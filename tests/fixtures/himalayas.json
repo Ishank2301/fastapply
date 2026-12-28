@@ -1,0 +1,17 @@
+{
+  "jobs": [
+    {
+      "title": "Platform Engineer",
+      "companyName": "SkyMesh",
+      "companySlug": "skymesh",
+      "slug": "platform-engineer-1",
+      "applicationLink": "https://jobs.lever.co/skymesh/pe-1",
+      "locationRestrictions": ["India", "Worldwide"],
+      "pubDate": 1798339200,
+      "currency": "USD",
+      "minSalary": 75000,
+      "maxSalary": 100000,
+      "description": "<p>Python, Kubernetes, Postgres, Distributed Systems.</p>"
+    }
+  ]
+}
