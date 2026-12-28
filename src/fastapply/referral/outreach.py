@@ -57,6 +57,11 @@ def compute_send_window_utc(country_code: str | None, now_utc: datetime) -> date
     return candidate.astimezone(timezone.utc)
 
 
+def _is_germany(country_code: str | None, email: str) -> bool:
+    cc = (country_code or "").strip().upper()
+    return cc in ("DE", "DEU") or email.strip().lower().endswith(".de")
+
+
 def _sanitize_plain(text: str) -> str:
     cleaned = re.sub(r"<[^>]+>", "", text)
     for bad in _URL_SHORTENERS:
@@ -65,8 +70,12 @@ def _sanitize_plain(text: str) -> str:
     return cleaned.strip()
 
 
+def _sanitize_subject(text: str) -> str:
+    return re.sub(r"[\r\n\t]+", " ", _sanitize_plain(text)).strip()
+
+
 def _validate_contact_sendable(contact: ContactRecord) -> None:
-    if (contact.country_code or "").upper() == "DE":
+    if _is_germany(contact.country_code, contact.email):
         raise ValueError("Blocked: automated cold email to Germany (DE) violates UWG § 7.")
     if contact.do_not_contact:
         raise ValueError(f"Blocked: contact {contact.email} is on permanent DNC list.")
