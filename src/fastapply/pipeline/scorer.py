@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+
+from fastapply.models import AppConfig, RawOpportunity, ScoreResult
+from fastapply.tailor.sanitizer import sanitize_jd_html
+
+_US_ONLY_PATTERNS = (
+    "us citizens only",
+    "u.s. citizens only",
+    "no visa sponsorship",
+    "unable to sponsor",
+    "must be authorized to work in the united states without sponsorship",
+    "must be located in the us",
+    "must be located in the u.s",
+    "located in the united states",
+    "remote (us only)",
+    "us only",
+    "u.s. only",
+    "usa only",
+    "north america only",
+    "eu only",
+    "uk only",
+)
+_DIRECT_ATS_SET = {"ashby", "greenhouse", "lever", "rippling", "workable", "keka"}
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _keyword_present(text: str, kw: str) -> bool:
+    escaped = re.escape(kw.lower().strip())
+    return bool(re.search(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", text))
+
+
+def score_opportunity(
+    opp: RawOpportunity,
+    cfg: AppConfig,
+    *,
+    now_utc: datetime,
+    has_warm_signal: bool = False,
+) -> ScoreResult:
+    clean_jd = sanitize_jd_html(opp.jd_text)
+    haystack = f"{opp.title}\n{opp.location_raw or ''}\n{clean_jd}".lower()
+
+    for bad in cfg.candidate_profile.exclude_keywords:
+        if bad.strip() and _keyword_present(haystack, bad):
+            return ScoreResult(
+                total=0.0,
+                band="SKIP",
+                knockout_reason=f"exclude_keyword:{bad}",
+                breakdown={},
+            )
+
+    if cfg.targeting.require_eor_or_contractor_ok:
+        if opp.work_mode == "onsite_restricted":
+            return ScoreResult(
+                total=0.0,
+                band="SKIP",
+                knockout_reason="work_auth_lock:restricted_region",
+                breakdown={},
+            )
+        for pat in _US_ONLY_PATTERNS:
+            if pat in haystack:
+                return ScoreResult(
+                    total=0.0,
+                    band="SKIP",
+                    knockout_reason=f"work_auth_lock:{pat}",
+                    breakdown={},
+                )
+
+    kws = [k for k in cfg.candidate_profile.include_keywords if k.strip()]
+    matched_kws = [k for k in kws if _keyword_present(haystack, k)]
+    skills_fit = round(35.0 * (len(matched_kws) / len(kws)), 2) if kws else 17.5
+
+    title_l = opp.title.lower()
+    role_match = any(r.lower() in title_l for r in cfg.candidate_profile.target_roles)
+    if not role_match:
+        tokens = {t for r in cfg.candidate_profile.target_roles for t in r.lower().split() if len(t) > 2}
+        title_hits = sum(1 for t in tokens if t in title_l)
+        exp_align = min(14.0, title_hits * 7.0)
+    else:
+        exp_align = 20.0
+
+    flags: list[str] = []
+    posted_dt = _parse_iso(opp.posted_at)
+    if posted_dt is None:
+        freshness = 6.0
+    else:
+        age_hours = max(0.0, (now_utc - posted_dt).total_seconds() / 3600.0)
+        age_days = age_hours / 24.0
+        if age_hours <= 24.0:
+            freshness = 15.0
+        elif age_hours <= 48.0:
+            freshness = 11.0
+        elif age_days <= 7.0:
+            freshness = 6.0
+        elif age_days <= 14.0:
+            freshness = 3.0
+        else:
+            freshness = 0.0
+            if age_days > 30.0:
+                flags.append("stale_posting_gt_30d")
+
+    if has_warm_signal or opp.channel_tier == 1:
+        channel_signal = 20.0
+    elif opp.ats_platform in _DIRECT_ATS_SET:
+        channel_signal = 17.0
+    elif opp.channel_tier == 2:
+        channel_signal = 14.0
+    elif opp.channel_tier == 3:
+        channel_signal = 6.0
+    else:
+        channel_signal = 2.0
+
+    loc_text = f"{opp.location_raw or ''} {opp.work_mode or ''}".lower()
+    geo_hit = any(g.lower() in loc_text for g in cfg.targeting.geography_allowed)
+    if geo_hit or opp.work_mode in ("remote_in", "remote_global"):
+        comp_remote = 10.0
+    elif "remote" in loc_text or "india" in loc_text:
+        comp_remote = 8.0
+    else:
+        comp_remote = 3.0
+
+    breakdown = {
+        "skills_fit": skills_fit,
+        "experience_alignment": exp_align,
+        "freshness": freshness,
+        "channel_signal": channel_signal,
+        "comp_remote_fit": comp_remote,
+    }
+    total = round(sum(breakdown.values()), 2)
+    if total >= 82.0:
+        band = "A"
+    elif total >= cfg.candidate_profile.min_match_score:
+        band = "B"
+    elif total >= 58.0:
+        band = "C"
+    else:
+        band = "SKIP"
+
+    return ScoreResult(total=total, band=band, breakdown=breakdown, flags=flags)
