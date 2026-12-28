@@ -93,6 +93,7 @@ def route_event(
     if event.urgency == "P1":
         urgent_deadline = event.deadline.hours_remaining is not None and event.deadline.hours_remaining < 24.0
         if is_quiet_hours_ist(now_utc, quiet_hours) and not urgent_deadline:
+            db.defer_notification(event, text)
             return "deferred_quiet_hours"
         tg.send_message(text)
         return "sent_p1"
