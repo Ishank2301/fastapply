@@ -330,7 +330,7 @@ def draft_referrals(
 ) -> None:
     """Draft 3-step plain-text referral sequences for verified contacts on awaiting applications."""
     from fastapply.models import ContactRecord
-    from fastapply.referral.outreach import draft_referral_sequence
+    from fastapply.referral.outreach import _is_germany, draft_referral_sequence
 
     cfg = load_config(config)
     truth_ledger = load_ledger(ledger)
@@ -340,11 +340,19 @@ def draft_referrals(
     drafted = 0
     try:
         for opp_row, app_row in database.list_awaiting_approval():
-            contacts = database.list_contacts_for_company(opp_row["company_domain"])
+            domain = opp_row["company_domain"]
+            if database.company_has_active_reply_or_interview(domain):
+                continue
+            contacts = database.list_contacts_for_company(domain)
+            queued_for_co = database.count_active_company_contacts(domain)
             for crow in contacts:
+                if queued_for_co >= cfg.quotas.max_concurrent_contacts_per_co:
+                    break
                 if crow["do_not_contact"] or crow["verification"] != "valid":
                     continue
-                if (crow.get("country_code") or "").upper() == "DE":
+                if _is_germany(crow.get("country_code"), crow["email"]):
+                    continue
+                if database.has_active_outreach_step(app_row["id"], crow["id"], 0):
                     continue
                 contact = ContactRecord(
                     company_domain=crow["company_domain"],
@@ -373,8 +381,13 @@ def draft_referrals(
                     now_utc=now_utc,
                 )
                 for draft in seq:
-                    database.queue_outreach(crow["id"], draft, status="draft" if cfg.autonomy.require_hitl_first_touch_email else "approved")
+                    if draft.sequence_step == 0:
+                        st = "draft" if cfg.autonomy.require_hitl_first_touch_email else "approved"
+                    else:
+                        st = "approved" if cfg.autonomy.auto_send_verified_followups else "draft"
+                    database.queue_outreach(crow["id"], draft, status=st)
                     drafted += 1
+                queued_for_co += 1
                 typer.echo(f"Queued sequence for {contact.email} ({opp_row['company_name']})")
         typer.echo(f"drafted={drafted}")
     finally:
@@ -391,6 +404,9 @@ def send_queue(
     """Process due approved referral emails enforcing organic ramp, cooldowns, and bounce breaker."""
     from fastapply.referral.gmail_sender import GmailSender, check_oauth_mode_warning
 
+    if not dry_run:
+        typer.echo("Live Gmail API sending requires optional extra: pip install '.[gmail]' and wired OAuth transport.")
+        raise typer.Exit(code=1)
     cfg = load_config(config)
     warn = check_oauth_mode_warning(cfg.identity.oauth_mode)
     if warn:
@@ -407,9 +423,9 @@ def send_queue(
             cfg,
             now_utc=datetime.now(timezone.utc),
             warmup_start_utc=w_dt,
-            dry_run=dry_run,
+            dry_run=True,
         )
-        typer.echo(f"send_queue complete: processed={len(sent)} dry_run={dry_run}")
+        typer.echo(f"send_queue complete: processed={len(sent)} dry_run=True")
     finally:
         database.close()
 
@@ -420,20 +436,17 @@ def sync_inbox(
     dry_run: bool = typer.Option(True, "--dry-run/--live"),
 ) -> None:
     """Run Gmail delta sync -> deterministic filters -> triage -> suppression sync."""
-    from fastapply.inbox.gmail_poller import sync_inbox_delta
-
     database = Database(db)
     database.migrate()
     try:
         if dry_run:
-            class _NoopFetcher:
-                def fetch_since(self, history_id: str | None):
-                    return [], history_id or "0"
-
-            events = sync_inbox_delta(database, _NoopFetcher(), now_utc=datetime.now(timezone.utc))
-            typer.echo(f"sync-inbox dry-run complete: events={len(events)}")
+            hid = database.get_bot_state("gmail_history_id") or "unset"
+            last_sync = database.get_bot_state("last_inbox_sync_utc") or "never"
+            oauth_ok = database.get_bot_state("oauth_ok") or "unknown"
+            typer.echo(f"sync-inbox dry-run (read-only): history_id={hid} last_sync={last_sync} oauth_ok={oauth_ok}")
             return
         typer.echo("Live Gmail API polling requires optional extra: pip install '.[gmail]' and OAuth credentials.")
+        raise typer.Exit(code=1)
     finally:
         database.close()
 
@@ -462,6 +475,7 @@ def prefill(
             typer.echo(json.dumps(execute_prefill_dry_run(plan), indent=2))
             return
         typer.echo("Live local Playwright pre-fill requires optional extra: pip install '.[assist]'.")
+        raise typer.Exit(code=1)
     finally:
         database.close()
 
