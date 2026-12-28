@@ -30,6 +30,28 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
 }
 
 
+_NON_CORPORATE_DOMAINS: frozenset[str] = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "yahoo.com",
+        "outlook.com",
+        "hotmail.com",
+        "icloud.com",
+        "proton.me",
+        "protonmail.com",
+        "greenhouse.io",
+        "ashbyhq.com",
+        "lever.co",
+        "workable.com",
+        "keka.com",
+        "rippling.com",
+        "calendly.com",
+    }
+)
+_TERMINAL_STATES: tuple[str, ...] = ("SKIPPED", "REJECTED", "WITHDRAWN", "GHOSTED")
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -96,6 +118,20 @@ class Database:
             CREATE TABLE IF NOT EXISTS bot_state (
               key                 TEXT PRIMARY KEY,
               value               TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS suppressed_emails (
+              email               TEXT PRIMARY KEY,
+              reason              TEXT NOT NULL,
+              created_at          TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_notifications (
+              event_id            TEXT PRIMARY KEY,
+              urgency             TEXT NOT NULL,
+              message_text        TEXT NOT NULL,
+              created_at          TEXT NOT NULL,
+              flushed_at          TEXT
             );
 
             CREATE TABLE IF NOT EXISTS contacts (
@@ -510,13 +546,22 @@ class Database:
     # --- Phase 2 Contact & Provenance Helpers ---
     def upsert_contact(self, contact: ContactRecord) -> str:
         email = contact.email.strip().lower()
-        existing = self.conn.execute(
-            "SELECT id, do_not_contact, dnc_reason FROM contacts WHERE email = ?", (email,)
+        tomb = self.conn.execute(
+            "SELECT reason FROM suppressed_emails WHERE email = ?", (email,)
         ).fetchone()
+        existing = self.conn.execute(
+            "SELECT id, do_not_contact, dnc_reason, country_code FROM contacts WHERE email = ?", (email,)
+        ).fetchone()
+        incoming_cc = contact.country_code.strip().upper() if contact.country_code else None
         if existing:
-            # Never clear an existing permanent DNC flag on re-enrichment.
-            dnc = 1 if (existing["do_not_contact"] or contact.do_not_contact) else 0
-            reason = existing["dnc_reason"] or contact.dnc_reason
+            dnc = 1 if (existing["do_not_contact"] or contact.do_not_contact or tomb) else 0
+            reason = existing["dnc_reason"] or (tomb["reason"] if tomb else None) or contact.dnc_reason
+            prev_cc = existing["country_code"]
+            # Never clear or downgrade DE/DEU UWG protection on re-enrichment.
+            if prev_cc and prev_cc.strip().upper() in ("DE", "DEU"):
+                country_code = prev_cc.strip().upper()
+            else:
+                country_code = incoming_cc or prev_cc
             self.conn.execute(
                 """
                 UPDATE contacts
@@ -531,7 +576,7 @@ class Database:
                     contact.verification,
                     contact.source_type,
                     contact.source_url,
-                    contact.country_code,
+                    country_code,
                     dnc,
                     reason,
                     existing["id"],
@@ -540,6 +585,8 @@ class Database:
             self.conn.commit()
             return str(existing["id"])
         cid = str(uuid.uuid4())
+        dnc_init = int(bool(contact.do_not_contact or tomb))
+        reason_init = (tomb["reason"] if tomb else None) or contact.dnc_reason
         self.conn.execute(
             """
             INSERT INTO contacts(
@@ -557,9 +604,9 @@ class Database:
                 contact.verification,
                 contact.source_type,
                 contact.source_url,
-                contact.country_code,
-                int(contact.do_not_contact),
-                contact.dnc_reason,
+                incoming_cc,
+                dnc_init,
+                reason_init,
                 _utc_now_iso(),
             ),
         )
@@ -581,6 +628,11 @@ class Database:
 
     def set_contact_dnc(self, email: str, reason: str) -> None:
         em = email.strip().lower()
+        self.conn.execute(
+            "INSERT INTO suppressed_emails(email, reason, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(email) DO UPDATE SET reason = excluded.reason",
+            (em, reason, _utc_now_iso()),
+        )
         self.conn.execute(
             "UPDATE contacts SET do_not_contact = 1, dnc_reason = ? WHERE email = ?",
             (reason, em),
@@ -613,14 +665,41 @@ class Database:
         self.conn.commit()
         return oid
 
+    def has_active_outreach_step(
+        self, application_id: str | None, contact_id: str, sequence_step: int
+    ) -> bool:
+        if application_id:
+            row = self.conn.execute(
+                "SELECT 1 FROM outreach_events WHERE application_id = ? AND contact_id = ? AND sequence_step = ? AND status != 'suppressed' LIMIT 1",
+                (application_id, contact_id, sequence_step),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT 1 FROM outreach_events WHERE application_id IS NULL AND contact_id = ? AND sequence_step = ? AND status != 'suppressed' LIMIT 1",
+                (contact_id, sequence_step),
+            ).fetchone()
+        return row is not None
+
+    def claim_outreach_for_send(self, outreach_id: str) -> bool:
+        cur = self.conn.execute(
+            "UPDATE outreach_events SET status = 'sending' WHERE id = ? AND status IN ('approved', 'scheduled')",
+            (outreach_id,),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def release_outreach_claim(self, outreach_id: str) -> None:
+        self.conn.execute(
+            "UPDATE outreach_events SET status = 'approved' WHERE id = ? AND status = 'sending'",
+            (outreach_id,),
+        )
+        self.conn.commit()
+
     def list_due_outreach(self, now_utc: datetime) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """
             SELECT oe.*, c.email AS contact_email, c.company_domain, c.country_code,
-                   c.do_not_contact, c.verification,
-                   (SELECT prev.rfc_message_id FROM outreach_events prev
-                     WHERE prev.contact_id = oe.contact_id AND prev.sequence_step = 0 AND prev.rfc_message_id IS NOT NULL
-                     ORDER BY prev.sent_at_utc DESC LIMIT 1) AS in_reply_to
+                   c.do_not_contact, c.verification
               FROM outreach_events oe
               JOIN contacts c ON c.id = oe.contact_id
              WHERE oe.status IN ('approved', 'scheduled')
@@ -632,7 +711,18 @@ class Database:
         out = []
         for r in rows:
             d = dict(r)
-            d["references"] = d.get("in_reply_to")
+            prior = self.conn.execute(
+                """
+                SELECT rfc_message_id FROM outreach_events
+                 WHERE contact_id = ? AND sequence_step < ? AND rfc_message_id IS NOT NULL
+                   AND status IN ('sent', 'bounced')
+                 ORDER BY sequence_step ASC, sent_at_utc ASC
+                """,
+                (d["contact_id"], d["sequence_step"]),
+            ).fetchall()
+            ids = [str(p["rfc_message_id"]) for p in prior]
+            d["in_reply_to"] = ids[-1] if ids else None
+            d["references"] = " ".join(ids) if ids else None
             out.append(d)
         return out
 
@@ -726,17 +816,18 @@ class Database:
         )
 
     def company_has_active_reply_or_interview(self, company_domain: str) -> bool:
+        dom = company_domain.lower()
         row = self.conn.execute(
             """
             SELECT 1 FROM activity_events ae
               LEFT JOIN applications a ON a.id = ae.application_id
               LEFT JOIN opportunities o ON o.id = a.opportunity_id
               LEFT JOIN contacts c ON c.id = ae.contact_id
-             WHERE ae.category IN ('REFERRAL_GRANTED', 'INTERVIEW_INVITE', 'OA_ASSESSMENT', 'RECRUITER_SCREEN', 'OFFER')
+             WHERE ae.category IN ('REFERRAL_GRANTED', 'INTERVIEW_INVITE', 'OA_ASSESSMENT', 'RECRUITER_SCREEN', 'OFFER', 'REJECTION')
                AND (lower(o.company_domain) = ? OR lower(c.company_domain) = ?)
              LIMIT 1
             """,
-            (company_domain.lower(), company_domain.lower()),
+            (dom, dom),
         ).fetchone()
         return row is not None
 
@@ -808,21 +899,26 @@ class Database:
             if row:
                 return dict(row), "in_reply_to"
         dom = sender_domain.lower().strip()
-        if dom:
+        if dom and dom not in _NON_CORPORATE_DOMAINS:
             cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
-            row = self.conn.execute(
-                """
+            placeholders = ",".join("?" for _ in _TERMINAL_STATES)
+            rows = self.conn.execute(
+                f"""
                 SELECT a.id AS application_id, o.company_name, o.company_domain, o.external_req_id
                   FROM applications a
                   JOIN opportunities o ON o.id = a.opportunity_id
-                 WHERE lower(o.company_domain) = ? AND a.updated_at >= ?
+                 WHERE a.updated_at >= ?
+                   AND a.state NOT IN ({placeholders})
                  ORDER BY a.updated_at DESC
-                 LIMIT 1
                 """,
-                (dom, cutoff),
-            ).fetchone()
-            if row:
-                return dict(row), "sender_domain"
+                (cutoff, *_TERMINAL_STATES),
+            ).fetchall()
+            for r in rows:
+                od = str(r["company_domain"]).lower().strip()
+                if od in _NON_CORPORATE_DOMAINS:
+                    continue
+                if dom == od or dom.endswith(f".{od}"):
+                    return dict(r), "sender_domain"
         return None, "none"
 
     def reschedule_ooo_followups(self, email: str, new_scheduled_utc: str) -> int:
@@ -839,17 +935,35 @@ class Database:
         return cur.rowcount
 
     def mark_outreach_bounced_for_email(self, email: str) -> int:
-        cur = self.conn.execute(
+        # Mark only the most recent sent message as bounced (not earlier delivered steps).
+        row = self.conn.execute(
             """
-            UPDATE outreach_events
-               SET status = 'bounced'
+            SELECT id FROM outreach_events
              WHERE status = 'sent'
                AND contact_id IN (SELECT id FROM contacts WHERE email = ?)
+             ORDER BY sent_at_utc DESC, sequence_step DESC
+             LIMIT 1
             """,
             (email.strip().lower(),),
+        ).fetchone()
+        if not row:
+            return 0
+        self.conn.execute("UPDATE outreach_events SET status = 'bounced' WHERE id = ?", (row["id"],))
+        self.conn.commit()
+        return 1
+
+    def defer_notification(self, event: TriageEvent, message_text: str) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pending_notifications(event_id, urgency, message_text, created_at) VALUES (?, ?, ?, ?)",
+            (event.event_id, event.urgency, message_text, _utc_now_iso()),
         )
         self.conn.commit()
-        return cur.rowcount
+
+    def list_pending_notifications(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM pending_notifications WHERE flushed_at IS NULL ORDER BY created_at ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def pipeline_stats(self) -> dict[str, int]:
         stats: dict[str, int] = {
