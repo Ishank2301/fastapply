@@ -293,3 +293,211 @@ def stats(
         database.close()
     for key in sorted(data):
         typer.echo(f"{key}: {data[key]}")
+
+
+@app.command()
+def enrich(
+    domain: str = typer.Option(..., "--domain", help="Company domain (e.g., nova.ai)."),
+    country: str | None = typer.Option(None, "--country", help="ISO country code (e.g., IN, US, DE)."),
+    role: list[str] = typer.Option(["founder", "engineering manager", "recruiter"], "--role"),
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+) -> None:
+    """Discover and verify referral contacts via Apollo -> Hunter -> MillionVerifier waterfall."""
+    from fastapply.referral.enrichment import EnrichmentClient
+
+    client = EnrichmentClient(
+        apollo_api_key=os.environ.get("APOLLO_API_KEY"),
+        hunter_api_key=os.environ.get("HUNTER_API_KEY"),
+        millionverifier_api_key=os.environ.get("MILLIONVERIFIER_API_KEY"),
+    )
+    contacts = client.enrich_company_contacts(domain, role, country_code=country)
+    database = Database(db)
+    database.migrate()
+    try:
+        for c in contacts:
+            database.upsert_contact(c)
+            typer.echo(f"Saved {c.email} [{c.role_persona} | {c.verification} | {c.source_type}]")
+        typer.echo(f"Total saved: {len(contacts)}")
+    finally:
+        database.close()
+
+
+@app.command("draft-referrals")
+def draft_referrals(
+    config: Path = typer.Option(Path("config/fastapply_config.yaml"), "--config"),
+    ledger: Path = typer.Option(Path("data/career_ledger.yaml"), "--ledger"),
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+) -> None:
+    """Draft 3-step plain-text referral sequences for verified contacts on awaiting applications."""
+    from fastapply.models import ContactRecord
+    from fastapply.referral.outreach import draft_referral_sequence
+
+    cfg = load_config(config)
+    truth_ledger = load_ledger(ledger)
+    now_utc = datetime.now(timezone.utc)
+    database = Database(db)
+    database.migrate()
+    drafted = 0
+    try:
+        for opp_row, app_row in database.list_awaiting_approval():
+            contacts = database.list_contacts_for_company(opp_row["company_domain"])
+            for crow in contacts:
+                if crow["do_not_contact"] or crow["verification"] != "valid":
+                    continue
+                if (crow.get("country_code") or "").upper() == "DE":
+                    continue
+                contact = ContactRecord(
+                    company_domain=crow["company_domain"],
+                    full_name=crow["full_name"],
+                    role_persona=crow["role_persona"],
+                    email=crow["email"],
+                    verification=crow["verification"],
+                    source_type=crow["source_type"],
+                    source_url=crow.get("source_url"),
+                    country_code=crow.get("country_code"),
+                    do_not_contact=bool(crow["do_not_contact"]),
+                    dnc_reason=crow.get("dnc_reason"),
+                )
+                opp_ctx = {
+                    "id": app_row["id"],
+                    "company_name": opp_row["company_name"],
+                    "title": opp_row["title"],
+                    "external_req_id": opp_row.get("external_req_id"),
+                    "timing_strategy": app_row["timing_strategy"],
+                }
+                seq = draft_referral_sequence(
+                    contact,
+                    truth_ledger,
+                    opp_ctx,
+                    resume_public_url=cfg.identity.resume_public_url,
+                    now_utc=now_utc,
+                )
+                for draft in seq:
+                    database.queue_outreach(crow["id"], draft, status="draft" if cfg.autonomy.require_hitl_first_touch_email else "approved")
+                    drafted += 1
+                typer.echo(f"Queued sequence for {contact.email} ({opp_row['company_name']})")
+        typer.echo(f"drafted={drafted}")
+    finally:
+        database.close()
+
+
+@app.command("send-queue")
+def send_queue(
+    config: Path = typer.Option(Path("config/fastapply_config.yaml"), "--config"),
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+    warmup_start: str = typer.Option(..., "--warmup-start", help="ISO UTC date organic ramp began."),
+    dry_run: bool = typer.Option(True, "--dry-run/--live"),
+) -> None:
+    """Process due approved referral emails enforcing organic ramp, cooldowns, and bounce breaker."""
+    from fastapply.referral.gmail_sender import GmailSender, check_oauth_mode_warning
+
+    cfg = load_config(config)
+    warn = check_oauth_mode_warning(cfg.identity.oauth_mode)
+    if warn:
+        typer.echo(f"[warn] {warn}")
+    w_dt = datetime.fromisoformat(warmup_start.replace("Z", "+00:00"))
+    if w_dt.tzinfo is None:
+        w_dt = w_dt.replace(tzinfo=timezone.utc)
+    database = Database(db)
+    database.migrate()
+    try:
+        sender = GmailSender(transport=None)
+        sent = sender.send_due_outreach(
+            database,
+            cfg,
+            now_utc=datetime.now(timezone.utc),
+            warmup_start_utc=w_dt,
+            dry_run=dry_run,
+        )
+        typer.echo(f"send_queue complete: processed={len(sent)} dry_run={dry_run}")
+    finally:
+        database.close()
+
+
+@app.command("sync-inbox")
+def sync_inbox(
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+    dry_run: bool = typer.Option(True, "--dry-run/--live"),
+) -> None:
+    """Run Gmail delta sync -> deterministic filters -> triage -> suppression sync."""
+    from fastapply.inbox.gmail_poller import sync_inbox_delta
+
+    database = Database(db)
+    database.migrate()
+    try:
+        if dry_run:
+            class _NoopFetcher:
+                def fetch_since(self, history_id: str | None):
+                    return [], history_id or "0"
+
+            events = sync_inbox_delta(database, _NoopFetcher(), now_utc=datetime.now(timezone.utc))
+            typer.echo(f"sync-inbox dry-run complete: events={len(events)}")
+            return
+        typer.echo("Live Gmail API polling requires optional extra: pip install '.[gmail]' and OAuth credentials.")
+    finally:
+        database.close()
+
+
+@app.command()
+def prefill(
+    application_id: str = typer.Argument(..., help="Application UUID from CRM."),
+    ledger: Path = typer.Option(Path("data/career_ledger.yaml"), "--ledger"),
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+    dry_run: bool = typer.Option(True, "--dry-run/--live"),
+) -> None:
+    """Build or run a strictly local, CAPTCHA-pausing assisted-apply pre-fill plan."""
+    import json
+    from fastapply.apply.assist import build_prefill_plan, execute_prefill_dry_run, is_local_residential_runtime
+
+    if not dry_run and not is_local_residential_runtime():
+        raise typer.BadParameter("Refusing live browser pre-fill inside cloud/CI/datacenter runtime.")
+    truth_ledger = load_ledger(ledger)
+    database = Database(db)
+    database.migrate()
+    try:
+        app_row = database.get_application(application_id)
+        opp_row = database.get_opportunity(app_row["opportunity_id"])
+        plan = build_prefill_plan(opp_row, app_row, truth_ledger)
+        if dry_run:
+            typer.echo(json.dumps(execute_prefill_dry_run(plan), indent=2))
+            return
+        typer.echo("Live local Playwright pre-fill requires optional extra: pip install '.[assist]'.")
+    finally:
+        database.close()
+
+
+@app.command("resume-outbound")
+def resume_outbound(
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+) -> None:
+    """Manually clear outbound pause / bounce circuit breaker after investigation."""
+    database = Database(db)
+    database.migrate()
+    try:
+        database.set_outbound_paused(False, "")
+        typer.echo("Outbound queue resumed.")
+    finally:
+        database.close()
+
+
+@app.command()
+def health(
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+) -> None:
+    """Evaluate OAuth canary, inbox silent gap, and rolling 7d bounce breaker health."""
+    from fastapply.notify.router import evaluate_health
+
+    database = Database(db)
+    database.migrate()
+    try:
+        oauth_ok = (database.get_bot_state("oauth_ok") or "1") == "1"
+        status = evaluate_health(database, now_utc=datetime.now(timezone.utc), oauth_ok=oauth_ok)
+        typer.echo(f"healthy: {str(status.healthy).lower()}")
+        typer.echo(f"urgency: {status.urgency}")
+        typer.echo(f"bounce_rate_7d: {status.bounce_rate_7d}% (n={status.bounce_sample_7d})")
+        typer.echo(f"outbound_paused: {status.outbound_paused}")
+        for alert in status.alerts:
+            typer.echo(f"alert: {alert}")
+    finally:
+        database.close()
+
