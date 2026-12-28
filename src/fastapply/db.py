@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapply.models import ContactRecord, OutreachDraft, PacketArtifact, RawOpportunity, ScoreResult
+from fastapply.models import ContactRecord, OutreachDraft, PacketArtifact, RawOpportunity, ScoreResult, TriageEvent
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "DISCOVERED": {"SKIPPED", "SCORED"},
@@ -739,6 +739,117 @@ class Database:
             (company_domain.lower(), company_domain.lower()),
         ).fetchone()
         return row is not None
+
+    # --- Phase 2 Inbox Activity & Thread-Link Helpers ---
+    def record_activity_event(
+        self, event: TriageEvent, *, contact_id: str | None = None
+    ) -> str:
+        existing = self.conn.execute(
+            "SELECT id FROM activity_events WHERE gmail_message_id = ?", (event.event_id,)
+        ).fetchone()
+        if existing:
+            return str(existing["id"])
+        aid = str(uuid.uuid4())
+        self.conn.execute(
+            """
+            INSERT INTO activity_events(
+              id, application_id, contact_id, gmail_message_id, category,
+              urgency, deadline_ist, raw_metadata_json, confidence, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                aid,
+                event.application_id,
+                contact_id,
+                event.event_id,
+                event.category,
+                event.urgency,
+                event.deadline.iso_ist,
+                event.model_dump_json(),
+                event.confidence_score,
+                _utc_now_iso(),
+            ),
+        )
+        self.conn.commit()
+        return aid
+
+    def find_application_by_thread_or_domain(
+        self,
+        thread_id: str | None,
+        in_reply_to: str | None,
+        sender_domain: str,
+    ) -> tuple[dict[str, Any] | None, str]:
+        if thread_id:
+            row = self.conn.execute(
+                """
+                SELECT a.id AS application_id, o.company_name, o.company_domain, o.external_req_id
+                  FROM outreach_events oe
+                  JOIN applications a ON a.id = oe.application_id
+                  JOIN opportunities o ON o.id = a.opportunity_id
+                 WHERE oe.gmail_thread_id = ?
+                 LIMIT 1
+                """,
+                (thread_id,),
+            ).fetchone()
+            if row:
+                return dict(row), "thread_id"
+        if in_reply_to:
+            row = self.conn.execute(
+                """
+                SELECT a.id AS application_id, o.company_name, o.company_domain, o.external_req_id
+                  FROM outreach_events oe
+                  JOIN applications a ON a.id = oe.application_id
+                  JOIN opportunities o ON o.id = a.opportunity_id
+                 WHERE oe.rfc_message_id = ?
+                 LIMIT 1
+                """,
+                (in_reply_to.strip(),),
+            ).fetchone()
+            if row:
+                return dict(row), "in_reply_to"
+        dom = sender_domain.lower().strip()
+        if dom:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+            row = self.conn.execute(
+                """
+                SELECT a.id AS application_id, o.company_name, o.company_domain, o.external_req_id
+                  FROM applications a
+                  JOIN opportunities o ON o.id = a.opportunity_id
+                 WHERE lower(o.company_domain) = ? AND a.updated_at >= ?
+                 ORDER BY a.updated_at DESC
+                 LIMIT 1
+                """,
+                (dom, cutoff),
+            ).fetchone()
+            if row:
+                return dict(row), "sender_domain"
+        return None, "none"
+
+    def reschedule_ooo_followups(self, email: str, new_scheduled_utc: str) -> int:
+        cur = self.conn.execute(
+            """
+            UPDATE outreach_events
+               SET scheduled_for_utc = ?
+             WHERE status IN ('approved', 'scheduled')
+               AND contact_id IN (SELECT id FROM contacts WHERE email = ?)
+            """,
+            (new_scheduled_utc, email.strip().lower()),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def mark_outreach_bounced_for_email(self, email: str) -> int:
+        cur = self.conn.execute(
+            """
+            UPDATE outreach_events
+               SET status = 'bounced'
+             WHERE status = 'sent'
+               AND contact_id IN (SELECT id FROM contacts WHERE email = ?)
+            """,
+            (email.strip().lower(),),
+        )
+        self.conn.commit()
+        return cur.rowcount
 
     def pipeline_stats(self) -> dict[str, int]:
         stats: dict[str, int] = {
