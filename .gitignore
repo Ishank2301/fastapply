@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.superpowers/
+
+# Secrets & personal data (never commit)
+.env
+config/fastapply_config.yaml
+config/company_slugs.yaml
+data/career_ledger.yaml
+data/fastapply.db
+data/fastapply.db-wal
+data/fastapply.db-shm
+packets/
+screenshots/
