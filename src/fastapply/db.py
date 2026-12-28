@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapply.models import ContactRecord, PacketArtifact, RawOpportunity, ScoreResult
+from fastapply.models import ContactRecord, OutreachDraft, PacketArtifact, RawOpportunity, ScoreResult
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "DISCOVERED": {"SKIPPED", "SCORED"},
@@ -586,6 +586,159 @@ class Database:
             (reason, em),
         )
         self.conn.commit()
+
+    # --- Phase 2 Outreach, Cooldown & Bounce-Breaker Helpers ---
+    def queue_outreach(
+        self, contact_id: str, draft: OutreachDraft, *, status: str = "approved"
+    ) -> str:
+        oid = str(uuid.uuid4())
+        self.conn.execute(
+            """
+            INSERT INTO outreach_events(
+              id, application_id, contact_id, sequence_step, status,
+              subject, body_plain, scheduled_for_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                oid,
+                draft.application_id,
+                contact_id,
+                draft.sequence_step,
+                status,
+                draft.subject,
+                draft.body_plain,
+                draft.scheduled_for_utc,
+            ),
+        )
+        self.conn.commit()
+        return oid
+
+    def list_due_outreach(self, now_utc: datetime) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT oe.*, c.email AS contact_email, c.company_domain, c.country_code,
+                   c.do_not_contact, c.verification,
+                   (SELECT prev.rfc_message_id FROM outreach_events prev
+                     WHERE prev.contact_id = oe.contact_id AND prev.sequence_step = 0 AND prev.rfc_message_id IS NOT NULL
+                     ORDER BY prev.sent_at_utc DESC LIMIT 1) AS in_reply_to
+              FROM outreach_events oe
+              JOIN contacts c ON c.id = oe.contact_id
+             WHERE oe.status IN ('approved', 'scheduled')
+               AND oe.scheduled_for_utc <= ?
+             ORDER BY oe.scheduled_for_utc ASC
+            """,
+            (now_utc.isoformat(),),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["references"] = d.get("in_reply_to")
+            out.append(d)
+        return out
+
+    def record_outreach_sent(
+        self, outreach_id: str, rfc_message_id: str, gmail_thread_id: str, sent_at_utc: str
+    ) -> None:
+        self.conn.execute(
+            "UPDATE outreach_events SET status = 'sent', rfc_message_id = ?, gmail_thread_id = ?, sent_at_utc = ? WHERE id = ?",
+            (rfc_message_id, gmail_thread_id, sent_at_utc, outreach_id),
+        )
+        self.conn.commit()
+
+    def suppress_outreach(self, outreach_id: str, reason: str) -> None:
+        self.conn.execute(
+            "UPDATE outreach_events SET status = 'suppressed', suppressed_reason = ? WHERE id = ? AND status IN ('draft', 'approved', 'scheduled')",
+            (reason, outreach_id),
+        )
+        self.conn.commit()
+
+    def suppress_pending_for_contact(self, email: str, reason: str) -> int:
+        cur = self.conn.execute(
+            """
+            UPDATE outreach_events
+               SET status = 'suppressed', suppressed_reason = ?
+             WHERE status IN ('draft', 'approved', 'scheduled')
+               AND contact_id IN (SELECT id FROM contacts WHERE email = ?)
+            """,
+            (reason, email.strip().lower()),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def suppress_pending_for_company(self, company_domain: str, reason: str) -> int:
+        cur = self.conn.execute(
+            """
+            UPDATE outreach_events
+               SET status = 'suppressed', suppressed_reason = ?
+             WHERE status IN ('draft', 'approved', 'scheduled')
+               AND contact_id IN (SELECT id FROM contacts WHERE lower(company_domain) = ?)
+            """,
+            (reason, company_domain.lower()),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def count_outreach_sent_today(self, now_utc: datetime) -> int:
+        prefix = now_utc.strftime("%Y-%m-%d")
+        return int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM outreach_events WHERE status IN ('sent', 'bounced') AND sent_at_utc LIKE ?",
+                (f"{prefix}%",),
+            ).fetchone()[0]
+        )
+
+    def rolling_7d_bounce_rate(self, now_utc: datetime) -> tuple[float, int]:
+        cutoff = (now_utc - timedelta(days=7)).isoformat()
+        row = self.conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN status = 'bounced' THEN 1 ELSE 0 END) AS bounces
+              FROM outreach_events
+             WHERE status IN ('sent', 'bounced') AND sent_at_utc >= ?
+            """,
+            (cutoff,),
+        ).fetchone()
+        total = int(row["total"] or 0)
+        bounces = int(row["bounces"] or 0)
+        if total == 0:
+            return 0.0, 0
+        return round((bounces / total) * 100.0, 2), total
+
+    def is_outbound_paused(self) -> bool:
+        return self.get_bot_state("outbound_paused") == "1"
+
+    def set_outbound_paused(self, paused: bool, reason: str = "") -> None:
+        self.set_bot_state("outbound_paused", "1" if paused else "0")
+        self.set_bot_state("outbound_paused_reason", reason if paused else "")
+
+    def count_active_company_contacts(self, company_domain: str) -> int:
+        return int(
+            self.conn.execute(
+                """
+                SELECT COUNT(DISTINCT oe.contact_id)
+                  FROM outreach_events oe
+                  JOIN contacts c ON c.id = oe.contact_id
+                 WHERE lower(c.company_domain) = ?
+                   AND oe.status = 'sent'
+                """,
+                (company_domain.lower(),),
+            ).fetchone()[0]
+        )
+
+    def company_has_active_reply_or_interview(self, company_domain: str) -> bool:
+        row = self.conn.execute(
+            """
+            SELECT 1 FROM activity_events ae
+              LEFT JOIN applications a ON a.id = ae.application_id
+              LEFT JOIN opportunities o ON o.id = a.opportunity_id
+              LEFT JOIN contacts c ON c.id = ae.contact_id
+             WHERE ae.category IN ('REFERRAL_GRANTED', 'INTERVIEW_INVITE', 'OA_ASSESSMENT', 'RECRUITER_SCREEN', 'OFFER')
+               AND (lower(o.company_domain) = ? OR lower(c.company_domain) = ?)
+             LIMIT 1
+            """,
+            (company_domain.lower(), company_domain.lower()),
+        ).fetchone()
+        return row is not None
 
     def pipeline_stats(self) -> dict[str, int]:
         stats: dict[str, int] = {
