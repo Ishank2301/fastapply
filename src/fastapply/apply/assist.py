@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
+from bs4 import BeautifulSoup
+
 from fastapply.models import CareerLedger, PrefillField, PrefillPlan
 
 _CLOUD_ENV_FLAGS = (
@@ -64,12 +66,22 @@ _ATS_SELECTORS: dict[str, dict[str, str]] = {
     },
 }
 
-_PAUSE_PATTERNS = (
-    ("captcha_detected", re.compile(r"g-recaptcha|cf-turnstile|hcaptcha\.com|arkoselabs|funcaptcha", re.IGNORECASE)),
-    ("email_security_code_required", re.compile(r"8-character\s+security\s+code|security\s+code\s+sent\s+to\s+your\s+email", re.IGNORECASE)),
-    ("otp_or_2fa_required", re.compile(r"one-time-code|enter\s+(?:the\s+)?(?:otp|verification\s+code|2fa)", re.IGNORECASE)),
-    ("final_submit_control_detected", re.compile(r"type=['\"]submit['\"][^>]*>.*submit\s+application|button[^>]*>\s*submit\s+application", re.IGNORECASE | re.DOTALL)),
+_TEXT_PAUSE_PATTERNS = (
+    ("captcha_detected", re.compile(r"g-recaptcha|recaptcha/api\.js|cf-turnstile|challenges\.cloudflare\.com|hcaptcha\.com|h-captcha|arkoselabs|funcaptcha|data-sitekey", re.IGNORECASE)),
+    ("email_security_code_required", re.compile(r"8[- ]character\s+security\s+code|security\s+code\s+sent\s+to\s+your\s+email", re.IGNORECASE)),
+    ("otp_or_2fa_required", re.compile(r"one-time-code|enter\s+(?:the\s+)?(?:otp|verification\s+code|2fa)|\bmfa\b|two-factor|authenticator\s+code", re.IGNORECASE)),
 )
+_SUBMIT_LABEL_RE = re.compile(r"\b(submit|apply)\b", re.IGNORECASE)
+
+
+def _safe_https_host(url: str) -> str | None:
+    if not url or "\\" in url:
+        return None
+    parts = urlsplit(url)
+    if parts.scheme.lower() != "https" or parts.username or parts.password:
+        return None
+    host = (parts.hostname or "").lower()
+    return host or None
 
 
 def is_local_residential_runtime(env: Mapping[str, str] | None = None) -> bool:
@@ -79,23 +91,41 @@ def is_local_residential_runtime(env: Mapping[str, str] | None = None) -> bool:
 
 
 def build_allowed_domains(apply_url: str, ats_platform: str) -> set[str]:
-    host = (urlsplit(apply_url).hostname or "").lower()
-    domains = set(_ATS_EXTRA_HOSTS.get(ats_platform, set()))
+    host = _safe_https_host(apply_url)
+    domains = set(_ATS_EXTRA_HOSTS.get(ats_platform.lower(), set()))
     if host:
         domains.add(host)
     return domains
 
 
+def _has_final_submit_control(page_html: str) -> bool:
+    soup = BeautifulSoup(page_html, "html.parser")
+    for btn in soup.find_all("button"):
+        btype = str(btn.get("type") or "").lower()
+        label = btn.get_text(" ", strip=True)
+        if btype == "submit" and _SUBMIT_LABEL_RE.search(label):
+            return True
+    for inp in soup.find_all("input"):
+        if str(inp.get("type") or "").lower() == "submit":
+            val = str(inp.get("value") or "")
+            if _SUBMIT_LABEL_RE.search(val) or not val:
+                return True
+    return False
+
+
 def should_pause_step(
     current_url: str, page_html: str, allowed_domains: set[str]
 ) -> str | None:
-    """Return pause reason whenever hitting off-allowlist redirects, CAPTCHA, email codes, OTP, or final Submit."""
-    host = (urlsplit(current_url).hostname or "").lower()
+    """Return pause reason on unsafe URL/off-allowlist redirects, CAPTCHA, email codes, OTP, or final Submit."""
+    host = _safe_https_host(current_url)
     if not host or host not in {d.lower() for d in allowed_domains}:
-        return f"off_allowlist_domain:{host or 'empty'}"
-    for reason, pattern in _PAUSE_PATTERNS:
-        if pattern.search(page_html or ""):
+        return f"off_allowlist_domain:{host or 'unsafe_or_non_https'}"
+    html_text = page_html or ""
+    for reason, pattern in _TEXT_PAUSE_PATTERNS:
+        if pattern.search(html_text):
             return reason
+    if _has_final_submit_control(html_text):
+        return "final_submit_control_detected"
     return None
 
 
@@ -104,7 +134,7 @@ def build_prefill_plan(
     app_row: dict[str, Any],
     ledger: CareerLedger,
 ) -> PrefillPlan:
-    ats = str(opp.get("ats_platform") or "greenhouse")
+    ats = str(opp.get("ats_platform") or "greenhouse").lower()
     apply_url = str(opp.get("apply_url") or "")
     selectors = _ATS_SELECTORS.get(ats, _ATS_SELECTORS["greenhouse"])
     fields: list[PrefillField] = [
@@ -118,7 +148,6 @@ def build_prefill_plan(
     if app_row.get("resume_pdf_path"):
         fields.append(PrefillField(label="resume_pdf", selector=selectors["resume"], value=str(app_row["resume_pdf_path"])))
 
-    # Locked answers copied verbatim — never inferred or mutated by LLMs.
     for key, val in ledger.locked_answers.model_dump().items():
         fields.append(
             PrefillField(label=key, selector=f"label:has-text('{key}')", value=str(val), locked=True)
