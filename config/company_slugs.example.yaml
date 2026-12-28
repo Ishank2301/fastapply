@@ -1,0 +1,40 @@
+# Copy to config/company_slugs.yaml and customize with your target employer ATS tokens.
+# Supported Phase 1 keyless platforms: greenhouse, ashby, lever, rippling, workable, keka.
+# Disallowed in Phase 1 (ToS/robots.txt/sunset): linkedin, naukri, smartrecruiters, recruitee, freshteam, darwinbox.
+companies:
+  - company_name: "Example Ashby Startup"
+    company_domain: "example-ashby.io"
+    ats_platform: "ashby"
+    token: "example"
+    enabled: false
+
+  - company_name: "Example Greenhouse Co"
+    company_domain: "example-gh.com"
+    ats_platform: "greenhouse"
+    token: "example"
+    enabled: false
+
+  - company_name: "Example Lever Co"
+    company_domain: "example-lever.com"
+    ats_platform: "lever"
+    token: "example"
+    enabled: false
+
+  - company_name: "Example Rippling Co"
+    company_domain: "example-rippling.com"
+    ats_platform: "rippling"
+    token: "example"
+    enabled: false
+
+  - company_name: "Example Workable Co"
+    company_domain: "example-workable.com"
+    ats_platform: "workable"
+    token: "example"
+    enabled: false
+
+  - company_name: "Example Keka India Startup"
+    company_domain: "example-india.in"
+    ats_platform: "keka"
+    token: "example"
+    portal_id: "00000000-0000-0000-0000-000000000000"
+    enabled: false
