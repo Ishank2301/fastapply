@@ -1,52 +1,60 @@
-# FastApply (Phase 1 MVP — Zero-Risk Core)
+# FastApply (Phase 1 MVP + Phase 2 V1)
 
-Local-first, human-in-the-loop job discovery, cross-portal deduplication, 100-point scoring, prompt-injection sanitization, zero-token fact-linted resume/outreach packet generation (`RenderCV` / Typst), SQLite CRM/state machine, and Telegram morning digest (`08:30 IST`).
+Local-first, human-in-the-loop job discovery, cross-portal deduplication, 100-point scoring, prompt-injection sanitization, zero-token fact-linted resume/outreach packet generation (`RenderCV` / Typst), DPDP/GDPR/UWG-compliant referral engine, Gmail delta triage, Telegram + Pushover alerting, local CAPTCHA-pausing pre-fill plans, and SQLite CRM.
 
-> **Safety Invariants:** No CAPTCHA solvers, no stealth browsers, no `li_at` cookies, no LinkedIn/Naukri/Glassdoor/Indeed scrapers, no automated `POST` application submissions, and zero hallucinated resume facts.
+> **Safety Invariants:** No CAPTCHA solvers, no stealth browsers, no `li_at` cookies, no LinkedIn/Naukri/Glassdoor/Indeed scrapers, no warm-up pools, no DIY SMTP probing, no automated `POST` application submissions, and zero hallucinated resume facts.
 
 ## Quickstart
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-# Optional PDF compilation via RenderCV (Typst):
-# .venv/bin/pip install -e ".[pdf]"
+# Optional extras:
+# .venv/bin/pip install -e ".[pdf]"     # rendercv[full] Typst PDF compilation
+# .venv/bin/pip install -e ".[gmail]"   # Google API OAuth libraries
+# .venv/bin/pip install -e ".[assist]"  # Local residential Playwright pre-fill
 
 .venv/bin/fastapply init
 ```
 
 1. Edit `data/career_ledger.yaml` with your real verified career facts, skills, and locked answers (`notice_period_days`, `current_ctc_lpa`, `expected_ctc_lpa`, visa/relocation).
 2. Edit `config/fastapply_config.yaml` (`seniority_track`, `target_roles`, keywords, `portal_email`, `resume_public_url`).
-3. Add target employer ATS tokens in `config/company_slugs.yaml` (`enabled: true`). Supported Phase 1 keyless platforms: `greenhouse`, `ashby`, `lever` (US→EU fallback), `rippling`, `workable`, `keka`.
-4. *(Optional)* Create a Telegram bot via `@BotFather`, send `/start`, and export `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (never commit `.env`).
+3. Add target employer ATS tokens in `config/company_slugs.yaml` (`enabled: true`). Supported keyless platforms: `greenhouse`, `ashby`, `lever` (US→EU fallback), `rippling`, `workable`, `keka`.
+4. Add keys to `.env` (created with mode `0600`, auto-loaded on CLI startup, never committed): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, optional `APOLLO_API_KEY`, `HUNTER_API_KEY`, `MILLIONVERIFIER_API_KEY`, `PUSHOVER_APP_TOKEN`, `PUSHOVER_USER_KEY`.
 
 ## Daily Commands
 
 ```bash
-# Dry-run without Telegram network sends or PDF binary:
+# Phase 1 — Discovery, tailoring & HITL digest
 .venv/bin/fastapply run-daily --dry-run --no-pdf
-
-# Live morning run (writes packets/ and sends Telegram digest + Approve/Skip cards):
 .venv/bin/fastapply run-daily
-
-# Long-poll Telegram for 1-tap Approve/Skip callbacks:
 .venv/bin/fastapply poll-bot
-
-# Record immutable confirmation screenshot after submitting locally in your real browser:
 .venv/bin/fastapply mark-applied <APPLICATION_ID> --screenshot ./screenshots/acme.png
-
-# Inspect funnel stats:
 .venv/bin/fastapply stats
+
+# Phase 2 — Referral enrichment, deliverability-safe outreach, inbox triage & local pre-fill
+.venv/bin/fastapply enrich --domain nova.ai --country IN
+.venv/bin/fastapply draft-referrals
+.venv/bin/fastapply send-queue --warmup-start 2026-12-28T00:00:00Z --dry-run
+.venv/bin/fastapply sync-inbox --dry-run
+.venv/bin/fastapply prefill <APPLICATION_ID> --dry-run
+.venv/bin/fastapply health
+.venv/bin/fastapply resume-outbound
 ```
+
+## Google OAuth Note (2025–2026)
+
+- **Recommended:** Custom personal domain on **Google Workspace India** configured as an **`Internal` OAuth app** (zero 7-day token expiry, zero CASA security audit, clean sender trust).
+- **Personal `@gmail.com` fallback:** External app set to **In Production** (avoid `Testing` mode's 7-day refresh-token expiry).
 
 ## Example `cron` Schedule (IST)
 
+`run-daily` dispatches the Telegram digest immediately when executed, so schedule at `08:30 IST` (or run discovery silently earlier):
+
 ```cron
 CRON_TZ=Asia/Kolkata
-0 6 * * * cd /path/to/fastapply && .venv/bin/fastapply run-daily >> data/cron.log 2>&1
+30 8 * * * cd /path/to/fastapply && .venv/bin/fastapply run-daily >> data/cron.log 2>&1
 ```
-
-*(Ensure `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are exported in your environment or loaded before invocation.)*
 
 ## Testing
 
@@ -54,11 +62,8 @@ CRON_TZ=Asia/Kolkata
 .venv/bin/pytest -v
 ```
 
-## Phase 1 Exit Criteria (from Approved Blueprint §10)
+## Phase Status
 
-- ≥100 deduplicated fresh roles scored across seeded Tier 1–2 sources.
-- `0` fabricated claims across 20 generated resume/note packets (enforced by zero-token fact linter).
-- Reliable morning digest arriving on Telegram (`08:30 IST`).
-- ≥10 real Tier 1/2 applications submitted manually with confirmation screenshots stored via `mark-applied`.
-
-*(Phase 2 adds Google Workspace `Internal` OAuth, local Stagehand v4 browser-assist pre-fill, Apollo/Hunter/MillionVerifier referral outreach, and 10m Gmail triage. Phase 3 adds 24/7 Pub/Sub + conversion analytics.)*
+- **Phase 1 (MVP):** Complete — zero-token discovery, dedup, scoring, sanitizer, fact linter, packet export, SQLite CRM, Telegram HITL.
+- **Phase 2 (V1):** Complete — CI, `CONTRIBUTING.md`, Apollo/Hunter/MillionVerifier waterfall, Germany `UWG §7` block, organic ramp + bounce breaker, deterministic-first Gmail triage, Pushover P0 alarms, local CAPTCHA-pausing pre-fill plans.
+- **Phase 3 (V2 — Planned):** Cloud `users.watch` + Pub/Sub 24/7 worker, DMARC `quarantine → reject`, optional `Reactive Resume v6` UI, 15-day conversion analytics loop.
