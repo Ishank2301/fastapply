@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapply.models import PacketArtifact, RawOpportunity, ScoreResult
+from fastapply.models import ContactRecord, PacketArtifact, RawOpportunity, ScoreResult
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "DISCOVERED": {"SKIPPED", "SCORED"},
@@ -506,6 +506,86 @@ class Database:
             """
         ).fetchall()
         return [(self.get_opportunity(r["opp_id"]), self.get_application(r["app_id"])) for r in rows]
+
+    # --- Phase 2 Contact & Provenance Helpers ---
+    def upsert_contact(self, contact: ContactRecord) -> str:
+        email = contact.email.strip().lower()
+        existing = self.conn.execute(
+            "SELECT id, do_not_contact, dnc_reason FROM contacts WHERE email = ?", (email,)
+        ).fetchone()
+        if existing:
+            # Never clear an existing permanent DNC flag on re-enrichment.
+            dnc = 1 if (existing["do_not_contact"] or contact.do_not_contact) else 0
+            reason = existing["dnc_reason"] or contact.dnc_reason
+            self.conn.execute(
+                """
+                UPDATE contacts
+                   SET full_name = ?, role_persona = ?, verification = ?,
+                       source_type = ?, source_url = ?, country_code = ?,
+                       do_not_contact = ?, dnc_reason = ?
+                 WHERE id = ?
+                """,
+                (
+                    contact.full_name,
+                    contact.role_persona,
+                    contact.verification,
+                    contact.source_type,
+                    contact.source_url,
+                    contact.country_code,
+                    dnc,
+                    reason,
+                    existing["id"],
+                ),
+            )
+            self.conn.commit()
+            return str(existing["id"])
+        cid = str(uuid.uuid4())
+        self.conn.execute(
+            """
+            INSERT INTO contacts(
+              id, company_domain, full_name, role_persona, email,
+              verification, source_type, source_url, country_code,
+              do_not_contact, dnc_reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cid,
+                contact.company_domain.lower(),
+                contact.full_name,
+                contact.role_persona,
+                email,
+                contact.verification,
+                contact.source_type,
+                contact.source_url,
+                contact.country_code,
+                int(contact.do_not_contact),
+                contact.dnc_reason,
+                _utc_now_iso(),
+            ),
+        )
+        self.conn.commit()
+        return cid
+
+    def get_contact_by_email(self, email: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM contacts WHERE email = ?", (email.strip().lower(),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_contacts_for_company(self, company_domain: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM contacts WHERE lower(company_domain) = ? ORDER BY created_at ASC",
+            (company_domain.lower(),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_contact_dnc(self, email: str, reason: str) -> None:
+        em = email.strip().lower()
+        self.conn.execute(
+            "UPDATE contacts SET do_not_contact = 1, dnc_reason = ? WHERE email = ?",
+            (reason, em),
+        )
+        self.conn.commit()
 
     def pipeline_stats(self) -> dict[str, int]:
         stats: dict[str, int] = {
