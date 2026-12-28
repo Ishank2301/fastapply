@@ -18,7 +18,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-pdf = ["rendercv>=2.0"]
+pdf = ["rendercv[full]>=2.0"]
+gmail = ["google-api-python-client>=2.140", "google-auth-oauthlib>=1.2"]
+assist = ["playwright>=1.48"]
 dev = ["pytest>=8.0", "respx>=0.21"]
 
 [project.scripts]
