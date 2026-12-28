@@ -1,0 +1,77 @@
+# Synthetic Canonical Career Truth Ledger — copy to data/career_ledger.yaml and replace with real verified facts.
+full_name: "Ada Example"
+email: "ada@example.dev"
+phone: null
+github_url: "https://github.com/ada-example"
+linkedin_url: "https://linkedin.com/in/ada-example"
+website_url: "https://example.dev"
+location: "Bengaluru, India"
+summary: "Backend and distributed systems engineer with experience scaling Python, Go, and Postgres platforms."
+
+experiences:
+  - id: "exp_01"
+    company: "Northstar Payments"
+    title: "Senior Software Engineer"
+    location: "Bengaluru, India"
+    start_date: "2024-03"
+    end_date: "present"
+    highlights:
+      - "Cut p99 latency 42% on Go and Kafka ingestion handling 80k RPS across multi-AZ clusters."
+      - "Designed idempotent Postgres ledger reconciliation saving 12 hrs/week of manual ops review."
+  - id: "exp_02"
+    company: "SignalCraft Labs"
+    title: "Software Engineer"
+    location: "Remote - India"
+    start_date: "2022-01"
+    end_date: "2024-02"
+    highlights:
+      - "Built TypeScript and Node.js webhook pipelines processing 1.2M events/day with zero data loss."
+
+projects:
+  - id: "proj_01"
+    name: "StreamGuard"
+    url: "https://github.com/ada-example/streamguard"
+    start_date: "2025-01"
+    end_date: "2025-08"
+    highlights:
+      - "Open-source Python rate-limiter library adopted by 3 teams with 99.9% test pass rate."
+
+education:
+  - id: "edu_01"
+    institution: "Example Institute of Technology"
+    degree: "B.Tech"
+    field: "Computer Science"
+    start_date: "2018-07"
+    end_date: "2022-05"
+    gpa: "8.7/10"
+
+verified_skills:
+  - "Python"
+  - "Go"
+  - "TypeScript"
+  - "Node"
+  - "Node.js"
+  - "Postgres"
+  - "PostgreSQL"
+  - "Kafka"
+  - "Docker"
+  - "Kubernetes"
+  - "Distributed Systems"
+  - "SQLite"
+  - "REST"
+  - "GraphQL"
+  - "Redis"
+
+locked_answers:
+  work_auth_india: true
+  requires_us_sponsorship: true
+  notice_period_days: 30
+  current_ctc_lpa: "ASK_OR_FILL"
+  expected_ctc_lpa: "ASK_OR_FILL"
+  willing_to_relocate_india: true
+
+prohibited_claims:
+  - "Staff Engineer"
+  - "US Citizen"
+  - "Green Card"
+  - "PhD"
