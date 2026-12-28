@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapply.config import AppConfig
 from fastapply.db import Database
-from fastapply.referral.outreach import organic_ramp_cap
+from fastapply.referral.outreach import _is_germany, organic_ramp_cap
 
 EmailTransport = Callable[[dict[str, Any]], str]
 
@@ -39,10 +39,22 @@ def build_rfc5322_plain_message(
 
 
 class GmailSender:
-    """Deliverability-safe outbound sender enforcing synchronous pre-send suppression."""
+    """Deliverability-safe outbound sender with atomic claim, orphan Re: block, and bounce breaker."""
 
     def __init__(self, transport: EmailTransport | None = None) -> None:
         self._transport = transport
+
+    def _check_breaker(self, db: Database, cfg: AppConfig, now_utc: datetime) -> bool:
+        if db.is_outbound_paused():
+            return False
+        bounce_rate, sample = db.rolling_7d_bounce_rate(now_utc)
+        if sample >= 15 and bounce_rate > cfg.quotas.bounce_circuit_breaker_pct:
+            db.set_outbound_paused(
+                True,
+                reason=f"bounce_circuit_breaker:{bounce_rate:.1f}% (n={sample})",
+            )
+            return False
+        return True
 
     def send_due_outreach(
         self,
@@ -54,15 +66,7 @@ class GmailSender:
         dry_run: bool = True,
         jitter_fn: Callable[[], int] | None = None,
     ) -> list[str]:
-        if db.is_outbound_paused():
-            return []
-
-        bounce_rate, sample = db.rolling_7d_bounce_rate(now_utc)
-        if sample >= 15 and bounce_rate > cfg.quotas.bounce_circuit_breaker_pct:
-            db.set_outbound_paused(
-                True,
-                reason=f"bounce_circuit_breaker:{bounce_rate:.1f}% (n={sample})",
-            )
+        if not self._check_breaker(db, cfg, now_utc):
             return []
 
         cap = organic_ramp_cap(warmup_start_utc, now_utc, cfg.quotas.max_new_referral_emails_per_day)
@@ -77,12 +81,10 @@ class GmailSender:
         for row in due_rows:
             if sent_today + len(sent_ids) >= cap:
                 break
-            if db.is_outbound_paused():
+            if not self._check_breaker(db, cfg, now_utc):
                 break
 
-            # Synchronous pre-send safety invariant.
-            country = (row.get("country_code") or "").upper()
-            if country == "DE":
+            if _is_germany(row.get("country_code"), str(row.get("contact_email") or "")):
                 db.suppress_outreach(row["id"], "germany_uwg_block")
                 continue
             if row.get("do_not_contact"):
@@ -94,6 +96,9 @@ class GmailSender:
             domain = str(row.get("company_domain") or "").lower()
             if db.company_has_active_reply_or_interview(domain):
                 db.suppress_outreach(row["id"], "company_reply_or_interview")
+                continue
+            if row["sequence_step"] > 0 and not row.get("in_reply_to"):
+                db.suppress_outreach(row["id"], "orphan_followup_no_step0")
                 continue
             if row["sequence_step"] == 0:
                 active_cnt = db.count_active_company_contacts(domain)
@@ -115,7 +120,14 @@ class GmailSender:
                 sent_ids.append(row["id"])
                 continue
 
-            rfc_id = self._transport(payload)
+            # Atomic claim prevents concurrent send-queue double-sends.
+            if not db.claim_outreach_for_send(row["id"]):
+                continue
+            try:
+                rfc_id = self._transport(payload)
+            except Exception:
+                db.release_outreach_claim(row["id"])
+                raise
             thread_id = row.get("gmail_thread_id") or rfc_id
             db.record_outreach_sent(row["id"], rfc_id, thread_id, now_utc.isoformat())
             sent_ids.append(row["id"])
