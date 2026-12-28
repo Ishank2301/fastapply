@@ -109,6 +109,7 @@ def test_fwd_strip_relative_deadline_and_new_thread_matching(tmp_path: Path):
         "Subject: Online Assessment\n\n"
         "Please complete within 48 hours on CodeSignal.",
         "me@gmail.com",
+        trusted_self_emails={"me@gmail.com"},
     )
     assert orig_from == "sarah@acme.io"
     assert "48 hours" in orig_body
