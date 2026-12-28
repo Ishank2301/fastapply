@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 SupportedAtsPlatform = Literal[
     "greenhouse",
@@ -13,6 +14,18 @@ SupportedAtsPlatform = Literal[
     "workable",
     "keka",
 ]
+VerificationStatus = Literal["valid", "catch_all", "invalid", "unverified"]
+UrgencyTier = Literal["P0", "P1", "P2", "P3"]
+RolePersona = Literal["founder", "hm", "alumni", "team_ic", "recruiter"]
+SourceProvenance = Literal[
+    "self_published_github",
+    "company_team_page",
+    "hn",
+    "apollo",
+    "hunter",
+    "manual",
+]
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class CompFloorConfig(BaseModel):
@@ -154,6 +167,13 @@ class CompanySlug(BaseModel):
     portal_id: str | None = None
     enabled: bool = True
 
+    @field_validator("token")
+    @classmethod
+    def _validate_token(cls, value: str) -> str:
+        if not value or ".." in value or not _SAFE_TOKEN_RE.match(value):
+            raise ValueError(f"Unsafe ATS slug token: {value!r}")
+        return value
+
 
 class RawOpportunity(BaseModel):
     company_name: str
@@ -215,3 +235,107 @@ class TelegramCallbackRecord(BaseModel):
     action: str
     expires_at_utc: datetime
     consumed_at_utc: datetime | None = None
+
+
+# --- Phase 2 (V1) Domain Contracts ---
+class ContactRecord(BaseModel):
+    company_domain: str
+    full_name: str
+    role_persona: RolePersona = "team_ic"
+    email: str
+    verification: VerificationStatus = "unverified"
+    source_type: SourceProvenance = "manual"
+    source_url: str | None = None
+    country_code: str | None = None
+    do_not_contact: bool = False
+    dnc_reason: str | None = None
+
+
+class OutreachDraft(BaseModel):
+    application_id: str | None = None
+    contact_email: str
+    sequence_step: int = Field(ge=0, le=2)
+    subject: str
+    body_plain: str
+    scheduled_for_utc: str
+    in_reply_to: str | None = None
+    references: str | None = None
+
+
+class CompanyMatch(BaseModel):
+    canonical_name: str | None = None
+    matched_via: Literal["thread_id", "in_reply_to", "sender_domain", "body_llm", "none"] = "none"
+    is_agency: bool = False
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class DeadlineInfo(BaseModel):
+    raw_text: str | None = None
+    iso_utc: str | None = None
+    iso_ist: str | None = None
+    hours_remaining: float | None = None
+
+
+class SuppressionDirective(BaseModel):
+    cancel_pending_followups: bool = False
+    scope: Literal["THREAD", "CONTACT", "COMPANY", "NONE"] = "NONE"
+    permanent_dnc: bool = False
+    ooo_return_date_utc: str | None = None
+
+
+class TriageEvent(BaseModel):
+    event_id: str
+    thread_id: str | None = None
+    category: Literal[
+        "REFERRAL_GRANTED",
+        "INTERVIEW_INVITE",
+        "OA_ASSESSMENT",
+        "RECRUITER_SCREEN",
+        "OFFER",
+        "REJECTION",
+        "ATS_CONFIRMATION",
+        "HUMAN_DEFERRAL",
+        "OPT_OUT",
+        "HARD_BOUNCE",
+        "OOO",
+        "NOISE",
+    ]
+    urgency: UrgencyTier
+    company_match: CompanyMatch = Field(default_factory=CompanyMatch)
+    application_id: str | None = None
+    external_req_id: str | None = None
+    action_required: str = "NONE"
+    deadline: DeadlineInfo = Field(default_factory=DeadlineInfo)
+    referral_url: str | None = None
+    oa_url: str | None = None
+    meeting_url: str | None = None
+    suppression: SuppressionDirective = Field(default_factory=SuppressionDirective)
+    suggested_reply_draft: str | None = None
+    confidence_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    edge_case_flags: list[str] = Field(default_factory=list)
+
+
+class HealthStatus(BaseModel):
+    healthy: bool
+    alerts: list[str] = Field(default_factory=list)
+    urgency: UrgencyTier = "P3"
+    bounce_rate_7d: float = 0.0
+    bounce_sample_7d: int = 0
+    outbound_paused: bool = False
+
+
+class PrefillField(BaseModel):
+    label: str
+    selector: str
+    value: str
+    locked: bool = False
+
+
+class PrefillPlan(BaseModel):
+    application_id: str
+    ats_platform: str
+    apply_url: str
+    allowed_domains: list[str]
+    fields: list[PrefillField]
+    stop_before_submit: Literal[True] = True
+    captcha_policy: Literal["pause_for_human"] = "pause_for_human"
