@@ -1,10 +1,32 @@
 from __future__ import annotations
 
-from typing import Literal
+import logging
+import re
 
 import httpx
 
 from fastapply.models import ContactRecord, RolePersona, VerificationStatus
+
+_QUERY_SECRET_RE = re.compile(r"([?&](?:api_key|api|token|key)=)[^&\s]+", re.IGNORECASE)
+
+
+class _QuerySecretRedactionFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if _QUERY_SECRET_RE.search(msg):
+            record.msg = _QUERY_SECRET_RE.sub(r"\1REDACTED", msg)
+            record.args = ()
+        return True
+
+
+def _install_redaction_filter() -> None:
+    for name in ("httpx", "httpcore"):
+        logger = logging.getLogger(name)
+        if not any(isinstance(f, _QuerySecretRedactionFilter) for f in logger.filters):
+            logger.addFilter(_QuerySecretRedactionFilter())
+
+
+_install_redaction_filter()
 
 _PERSONA_RANK: dict[str, int] = {
     "founder": 0,
