@@ -42,6 +42,7 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self.conn.execute("PRAGMA journal_mode = WAL;")
+        self.conn.execute("PRAGMA busy_timeout = 5000;")
 
     def close(self) -> None:
         self.conn.close()
@@ -336,6 +337,8 @@ class Database:
         packet: PacketArtifact | None,
         initial_state: str = "PACKET_READY",
     ) -> str:
+        if initial_state not in ALLOWED_TRANSITIONS:
+            raise ValueError(f"Unknown initial_state: {initial_state}")
         existing = self.conn.execute(
             "SELECT id FROM applications WHERE opportunity_id = ? OR idempotency_key = ?",
             (opportunity_id, idempotency_key),
@@ -404,8 +407,8 @@ class Database:
             """
             UPDATE applications
                SET state = ?,
-                   proof_screenshot = COALESCE(?, proof_screenshot),
-                   submitted_at = COALESCE(?, submitted_at),
+                   proof_screenshot = COALESCE(proof_screenshot, ?),
+                   submitted_at = COALESCE(submitted_at, ?),
                    last_activity_at = ?,
                    updated_at = ?
              WHERE id = ?
@@ -419,7 +422,8 @@ class Database:
     ) -> str:
         prefix = action.strip().lower()[:3] or "act"
         token = f"{prefix}:{secrets.token_urlsafe(12)}"
-        assert len(token.encode("utf-8")) <= 64
+        if len(token.encode("utf-8")) > 64:
+            raise RuntimeError("Callback token exceeded Telegram 64-byte cap.")
         expires = (datetime.now(timezone.utc) + timedelta(hours=ttl_hours)).isoformat()
         self.conn.execute(
             "INSERT INTO telegram_callbacks(token, application_id, action, expires_at_utc) VALUES (?, ?, ?, ?)",
@@ -431,6 +435,8 @@ class Database:
     def consume_callback_token(
         self, token: str, now_utc: datetime
     ) -> tuple[str, str, bool]:
+        if now_utc.tzinfo is None or now_utc.utcoffset() is None:
+            raise ValueError("now_utc must be timezone-aware UTC datetime.")
         row = self.conn.execute(
             "SELECT application_id, action, expires_at_utc, consumed_at_utc FROM telegram_callbacks WHERE token = ?",
             (token,),
