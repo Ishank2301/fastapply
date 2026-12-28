@@ -19,6 +19,7 @@ from fastapply.discovery.feeds import (
     fetch_wwr_rss,
 )
 from fastapply.discovery.http_client import PoliteHttpClient, check_url_live
+from fastapply.env_loader import load_dotenv_safe
 from fastapply.models import RawOpportunity
 from fastapply.notify.telegram import (
     TelegramClient,
@@ -35,6 +36,11 @@ app = typer.Typer(
     help="Local-first HITL job discovery, fact-linted packet export, and Telegram digest CLI.",
     no_args_is_help=True,
 )
+
+
+@app.callback()
+def _load_env() -> None:
+    load_dotenv_safe()
 
 
 def _idempotency_key(canonical_key: str, candidate_email: str) -> str:
@@ -56,6 +62,8 @@ def init(
         if src.exists() and not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+            if dst.name == ".env":
+                os.chmod(dst, 0o600)
             typer.echo(f"Created {dst} from {src}")
     database = Database(db)
     database.migrate()
@@ -256,8 +264,8 @@ def mark_applied(
     db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
 ) -> None:
     """Mark an approved application APPLIED and attach immutable confirmation screenshot proof."""
-    if not screenshot.exists():
-        raise typer.BadParameter(f"Screenshot path does not exist: {screenshot}")
+    if not screenshot.is_file():
+        raise typer.BadParameter(f"Screenshot path must be an existing file: {screenshot}")
     database = Database(db)
     database.migrate()
     try:
