@@ -1,0 +1,82 @@
+# fastapply_config.example.yaml — India-Aware Safe Defaults (Blueprint §11)
+candidate_profile:
+  seniority_track: "mid_senior"          # intern_new_grad | mid_senior | staff_pm
+  target_roles:
+    - "Software Engineer"
+    - "Full-Stack Engineer"
+    - "Backend Engineer"
+  include_keywords:
+    - "Python"
+    - "TypeScript"
+    - "Node"
+    - "Go"
+    - "Postgres"
+    - "Distributed Systems"
+  exclude_keywords:
+    - "Salesforce"
+    - "SAP"
+    - "WordPress"
+    - "PHP"
+    - "Unpaid"
+    - "Commission Only"
+  min_match_score: 72                    # A: 82+, B: 72-81, C: 58-71, Skip: <58
+  ai_eval_contracts_ok: false            # Set true if open to RLHF/SWE-bench contracts
+
+targeting:
+  geography_allowed:
+    - "India"
+    - "Bengaluru"
+    - "Remote - India"
+    - "Remote - Worldwide"
+    - "APAC"
+  require_eor_or_contractor_ok: true     # Skip US/EU-only roles without sponsorship/EOR
+  skip_germany_cold_email: true          # UWG § 7 legal protection
+  comp_currency_floor:
+    india_lpa_min: null                  # e.g., 24 (soft rank if null)
+    global_usd_min: null                 # e.g., 70000
+
+quotas:
+  max_applications_per_day: 15
+  max_new_referral_emails_per_day: 12
+  max_followups_per_thread: 2
+  max_concurrent_contacts_per_co: 2
+  bounce_circuit_breaker_pct: 3.0
+
+autonomy:
+  auto_discover_and_tailor: true
+  require_hitl_submit: true
+  require_hitl_first_touch_email: true
+  auto_send_verified_followups: false
+  jobspy_fallback_enabled: false
+
+resume:
+  ledger_path: "./data/career_ledger.yaml"
+  writing_samples_dir: "./data/writing-samples/"
+  compiler: "rendercv_typst"             # rendercv_typst | reactive_resume_v6
+  locked_answers:
+    work_auth_india: true
+    requires_us_sponsorship: true
+    notice_period_days: 30
+    current_ctc_lpa: "ASK_OR_FILL"
+    expected_ctc_lpa: "ASK_OR_FILL"
+    willing_to_relocate_india: true
+
+identity:
+  budget_tier: "pro_individual"          # lean_free | pro_individual | power_sprint
+  sending_email: "name@firstname.dev"
+  portal_email: "your.primary@gmail.com"
+  resume_public_url: "https://firstname.dev/resume.pdf"
+  oauth_mode: "workspace_internal"       # workspace_internal | personal_published_unverified
+  never_store_linkedin_creds: true
+
+notifications:
+  primary_channel: "telegram"
+  p0_alarm_backup: "pushover"
+  whatsapp_enabled: false
+  timezone: "Asia/Kolkata"
+  morning_digest_ist: "08:30"
+  evening_digest_ist: "20:30"
+  quiet_hours_ist:
+    - "23:00"
+    - "07:30"
+  inbox_ingestion: "gmail_poll_10m"      # gmail_poll_10m | gmail_pubsub_watch
