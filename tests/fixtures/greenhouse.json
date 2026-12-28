@@ -1,0 +1,12 @@
+{
+  "jobs": [
+    {
+      "id": 1001,
+      "title": "Senior Backend Engineer",
+      "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/1001",
+      "location": {"name": "Bengaluru, India"},
+      "updated_at": "2026-12-27T08:00:00Z",
+      "content": "<p>Python, Go, Postgres, Distributed Systems.</p>"
+    }
+  ]
+}
