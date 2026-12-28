@@ -1,0 +1,521 @@
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapply.models import PacketArtifact, RawOpportunity, ScoreResult
+
+ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+    "DISCOVERED": {"SKIPPED", "SCORED"},
+    "SCORED": {"SKIPPED", "PACKET_READY"},
+    "PACKET_READY": {"AWAITING_APPROVAL", "SKIPPED"},
+    "AWAITING_APPROVAL": {"SKIPPED", "REFERRAL_PENDING", "AWAITING_HUMAN_SUBMIT"},
+    "REFERRAL_PENDING": {"AWAITING_HUMAN_SUBMIT", "WITHDRAWN"},
+    "AWAITING_HUMAN_SUBMIT": {"APPLIED", "SKIPPED", "WITHDRAWN"},
+    "APPLIED": {"REFERRAL_SENT", "IN_PROCESS", "REJECTED", "GHOSTED", "WITHDRAWN"},
+    "REFERRAL_SENT": {"IN_PROCESS", "REJECTED", "GHOSTED", "WITHDRAWN"},
+    "IN_PROCESS": {"OA", "INTERVIEW", "REJECTED", "WITHDRAWN"},
+    "OA": {"INTERVIEW", "REJECTED", "WITHDRAWN"},
+    "INTERVIEW": {"OFFER", "REJECTED", "WITHDRAWN"},
+    "OFFER": set(),
+    "REJECTED": set(),
+    "GHOSTED": set(),
+    "WITHDRAWN": set(),
+    "SKIPPED": set(),
+}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Database:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON;")
+        self.conn.execute("PRAGMA journal_mode = WAL;")
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def migrate(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS opportunities (
+              id                TEXT PRIMARY KEY,
+              canonical_key     TEXT NOT NULL UNIQUE,
+              company_domain    TEXT NOT NULL,
+              company_name      TEXT NOT NULL,
+              title             TEXT NOT NULL,
+              external_req_id   TEXT,
+              ats_platform      TEXT,
+              channel_tier      INTEGER NOT NULL CHECK (channel_tier BETWEEN 1 AND 4),
+              apply_url         TEXT NOT NULL,
+              source_urls_json  TEXT NOT NULL DEFAULT '[]',
+              location_raw      TEXT,
+              work_mode         TEXT,
+              comp_summary      TEXT,
+              comp_currency     TEXT,
+              fit_score         REAL,
+              score_breakdown   TEXT,
+              jd_snapshot_text  TEXT,
+              first_seen_at     TEXT NOT NULL,
+              posted_at         TEXT,
+              liveness_checked  TEXT,
+              is_closed         INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS applications (
+              id                  TEXT PRIMARY KEY,
+              opportunity_id      TEXT NOT NULL UNIQUE REFERENCES opportunities(id),
+              idempotency_key     TEXT NOT NULL UNIQUE,
+              state               TEXT NOT NULL,
+              timing_strategy     TEXT NOT NULL,
+              resume_pdf_path     TEXT,
+              resume_pdf_sha256   TEXT,
+              cover_note_text     TEXT,
+              qa_answers_json     TEXT,
+              proof_screenshot    TEXT,
+              referral_url_used   TEXT,
+              fact_lint_passed    INTEGER NOT NULL DEFAULT 0,
+              digest_sent_at      TEXT,
+              submitted_at        TEXT,
+              last_activity_at    TEXT,
+              updated_at          TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bot_state (
+              key                 TEXT PRIMARY KEY,
+              value               TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS contacts (
+              id                TEXT PRIMARY KEY,
+              company_domain    TEXT NOT NULL,
+              full_name         TEXT NOT NULL,
+              role_persona      TEXT NOT NULL,
+              email             TEXT UNIQUE,
+              verification      TEXT NOT NULL,
+              source_type       TEXT NOT NULL,
+              source_url        TEXT,
+              country_code      TEXT,
+              do_not_contact    INTEGER NOT NULL DEFAULT 0,
+              dnc_reason        TEXT,
+              created_at        TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS outreach_events (
+              id                TEXT PRIMARY KEY,
+              application_id    TEXT REFERENCES applications(id),
+              contact_id        TEXT NOT NULL REFERENCES contacts(id),
+              sequence_step     INTEGER NOT NULL,
+              status            TEXT NOT NULL,
+              gmail_thread_id   TEXT,
+              rfc_message_id    TEXT,
+              subject           TEXT NOT NULL,
+              body_plain        TEXT NOT NULL,
+              scheduled_for_utc TEXT,
+              sent_at_utc       TEXT,
+              suppressed_reason TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS activity_events (
+              id                TEXT PRIMARY KEY,
+              application_id    TEXT REFERENCES applications(id),
+              contact_id        TEXT REFERENCES contacts(id),
+              gmail_message_id  TEXT UNIQUE,
+              category          TEXT NOT NULL,
+              urgency           TEXT NOT NULL,
+              deadline_ist      TEXT,
+              raw_metadata_json TEXT,
+              confidence        REAL,
+              user_acked_at     TEXT,
+              created_at        TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS telegram_callbacks (
+              token             TEXT PRIMARY KEY,
+              application_id    TEXT NOT NULL REFERENCES applications(id),
+              action            TEXT NOT NULL,
+              expires_at_utc    TEXT NOT NULL,
+              consumed_at_utc   TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS fetch_runs (
+              id                TEXT PRIMARY KEY,
+              source_label      TEXT NOT NULL,
+              ok                INTEGER NOT NULL,
+              found_count       INTEGER NOT NULL,
+              error_text        TEXT,
+              ran_at_utc        TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_opp_domain_closed ON opportunities(company_domain, is_closed);
+            CREATE INDEX IF NOT EXISTS idx_app_state_updated ON applications(state, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_outreach_status_sched ON outreach_events(status, scheduled_for_utc);
+            CREATE INDEX IF NOT EXISTS idx_contacts_domain_dnc ON contacts(company_domain, do_not_contact);
+            """
+        )
+        # Lightweight forward migration for pre-existing MVP DBs without digest_sent_at.
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(applications)").fetchall()}
+        if "digest_sent_at" not in cols:
+            self.conn.execute("ALTER TABLE applications ADD COLUMN digest_sent_at TEXT")
+        self.conn.commit()
+
+    def record_fetch_run(
+        self, source_label: str, *, ok: bool, found_count: int, error_text: str | None = None
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO fetch_runs(id, source_label, ok, found_count, error_text, ran_at_utc) VALUES (?, ?, ?, ?, ?, ?)",
+            (str(uuid.uuid4()), source_label, int(ok), found_count, error_text, _utc_now_iso()),
+        )
+        self.conn.commit()
+
+    def upsert_opportunity(
+        self, opp: RawOpportunity, canonical_key: str, source_url: str
+    ) -> tuple[str, bool]:
+        all_incoming = [source_url, opp.apply_url, *opp.extra_source_urls]
+        existing = self.conn.execute(
+            "SELECT id, source_urls_json, channel_tier, apply_url FROM opportunities WHERE canonical_key = ?",
+            (canonical_key,),
+        ).fetchone()
+        if existing:
+            urls: list[str] = json.loads(existing["source_urls_json"])
+            for url in [existing["apply_url"], *all_incoming]:
+                if url and url not in urls:
+                    urls.append(url)
+            new_tier = min(existing["channel_tier"], opp.channel_tier)
+            new_apply = opp.apply_url if opp.channel_tier < existing["channel_tier"] else existing["apply_url"]
+            self.conn.execute(
+                "UPDATE opportunities SET source_urls_json = ?, channel_tier = ?, apply_url = ?, is_closed = 0, liveness_checked = ? WHERE id = ?",
+                (json.dumps(urls), new_tier, new_apply, _utc_now_iso(), existing["id"]),
+            )
+            self.conn.commit()
+            return str(existing["id"]), False
+
+        opp_id = str(uuid.uuid4())
+        unique_urls: list[str] = []
+        for url in all_incoming:
+            if url and url not in unique_urls:
+                unique_urls.append(url)
+        self.conn.execute(
+            """
+            INSERT INTO opportunities(
+              id, canonical_key, company_domain, company_name, title,
+              external_req_id, ats_platform, channel_tier, apply_url, source_urls_json,
+              location_raw, work_mode, comp_summary, comp_currency, jd_snapshot_text,
+              first_seen_at, posted_at, liveness_checked, is_closed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                opp_id,
+                canonical_key,
+                opp.company_domain,
+                opp.company_name,
+                opp.title,
+                opp.external_req_id,
+                opp.ats_platform,
+                opp.channel_tier,
+                opp.apply_url,
+                json.dumps(unique_urls),
+                opp.location_raw,
+                opp.work_mode,
+                opp.comp_summary,
+                opp.comp_currency,
+                opp.jd_text,
+                _utc_now_iso(),
+                opp.posted_at,
+                _utc_now_iso(),
+            ),
+        )
+        self.conn.commit()
+        return opp_id, True
+
+    def get_opportunity(self, opportunity_id: str) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT * FROM opportunities WHERE id = ?", (opportunity_id,)
+        ).fetchone()
+        if not row:
+            raise KeyError(f"Unknown opportunity_id: {opportunity_id}")
+        data = dict(row)
+        data["source_urls"] = json.loads(data["source_urls_json"])
+        data["score_breakdown_dict"] = (
+            json.loads(data["score_breakdown"]) if data.get("score_breakdown") else {}
+        )
+        return data
+
+    def get_application(self, application_id: str) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT * FROM applications WHERE id = ?", (application_id,)
+        ).fetchone()
+        if not row:
+            raise KeyError(f"Unknown application_id: {application_id}")
+        return dict(row)
+
+    def get_application_by_opportunity(self, opportunity_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM applications WHERE opportunity_id = ?", (opportunity_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def find_existing_fuzzy_canonical_key(self, opp: RawOpportunity) -> str | None:
+        from difflib import SequenceMatcher
+        from fastapply.pipeline.dedup import normalize_title
+        from fastapply.tailor.sanitizer import sanitize_jd_html
+
+        target_title = normalize_title(opp.title)
+        target_jd = sanitize_jd_html(opp.jd_text).lower()
+        if not target_jd:
+            return None
+        rows = self.conn.execute(
+            "SELECT canonical_key, title, jd_snapshot_text FROM opportunities WHERE lower(company_domain) = ? AND is_closed = 0",
+            (opp.company_domain.lower(),),
+        ).fetchall()
+        for row in rows:
+            if normalize_title(row["title"]) != target_title:
+                continue
+            cand_jd = sanitize_jd_html(row["jd_snapshot_text"] or "").lower()
+            if cand_jd and SequenceMatcher(None, cand_jd, target_jd).ratio() >= 0.88:
+                return str(row["canonical_key"])
+        return None
+
+    def mark_missing_closed_for_source(
+        self,
+        company_domain: str,
+        ats_platform: str,
+        seen_urls: set[str],
+        fetch_ok: bool,
+    ) -> int:
+        if not fetch_ok:
+            return 0
+        rows = self.conn.execute(
+            "SELECT id, apply_url, source_urls_json, channel_tier FROM opportunities WHERE company_domain = ? AND ats_platform = ? AND is_closed = 0",
+            (company_domain, ats_platform),
+        ).fetchall()
+        closed = 0
+        for row in rows:
+            if row["channel_tier"] == 1:
+                continue
+            known_urls = set(json.loads(row["source_urls_json"]))
+            known_urls.add(row["apply_url"])
+            if not (known_urls & seen_urls):
+                self.conn.execute(
+                    "UPDATE opportunities SET is_closed = 1, liveness_checked = ? WHERE id = ?",
+                    (_utc_now_iso(), row["id"]),
+                )
+                closed += 1
+        self.conn.commit()
+        return closed
+
+    def record_score(self, opportunity_id: str, score: ScoreResult) -> None:
+        payload = {
+            "breakdown": score.breakdown,
+            "flags": score.flags,
+            "band": score.band,
+            "knockout_reason": score.knockout_reason,
+        }
+        self.conn.execute(
+            "UPDATE opportunities SET fit_score = ?, score_breakdown = ? WHERE id = ?",
+            (score.total, json.dumps(payload), opportunity_id),
+        )
+        self.conn.commit()
+
+    def stage_application(
+        self,
+        opportunity_id: str,
+        idempotency_key: str,
+        timing_strategy: str,
+        packet: PacketArtifact | None,
+        initial_state: str = "PACKET_READY",
+    ) -> str:
+        existing = self.conn.execute(
+            "SELECT id FROM applications WHERE opportunity_id = ? OR idempotency_key = ?",
+            (opportunity_id, idempotency_key),
+        ).fetchone()
+        if existing:
+            return str(existing["id"])
+
+        app_id = str(uuid.uuid4())
+        now = _utc_now_iso()
+        cover_note = None
+        qa_json = None
+        pdf_path = None
+        pdf_sha = None
+        lint_ok = 0
+        if packet is not None:
+            pdf_path = packet.resume_pdf_path
+            pdf_sha = packet.resume_pdf_sha256
+            cover_note = Path(packet.cover_note_path).read_text(encoding="utf-8")
+            qa_json = Path(packet.qa_answers_path).read_text(encoding="utf-8")
+            lint_ok = int(packet.fact_lint_passed)
+
+        self.conn.execute(
+            """
+            INSERT INTO applications(
+              id, opportunity_id, idempotency_key, state, timing_strategy,
+              resume_pdf_path, resume_pdf_sha256, cover_note_text, qa_answers_json,
+              fact_lint_passed, last_activity_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                app_id,
+                opportunity_id,
+                idempotency_key,
+                initial_state,
+                timing_strategy,
+                pdf_path,
+                pdf_sha,
+                cover_note,
+                qa_json,
+                lint_ok,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        return app_id
+
+    def transition_application(
+        self,
+        application_id: str,
+        to_state: str,
+        *,
+        proof_screenshot: str | None = None,
+        submitted_at: str | None = None,
+    ) -> None:
+        row = self.conn.execute(
+            "SELECT state FROM applications WHERE id = ?", (application_id,)
+        ).fetchone()
+        if not row:
+            raise KeyError(f"Unknown application_id: {application_id}")
+        current = str(row["state"])
+        if to_state not in ALLOWED_TRANSITIONS.get(current, set()):
+            raise ValueError(f"Illegal state transition: {current} -> {to_state}")
+        now = _utc_now_iso()
+        self.conn.execute(
+            """
+            UPDATE applications
+               SET state = ?,
+                   proof_screenshot = COALESCE(?, proof_screenshot),
+                   submitted_at = COALESCE(?, submitted_at),
+                   last_activity_at = ?,
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (to_state, proof_screenshot, submitted_at, now, now, application_id),
+        )
+        self.conn.commit()
+
+    def create_callback_token(
+        self, application_id: str, action: str, ttl_hours: int = 48
+    ) -> str:
+        prefix = action.strip().lower()[:3] or "act"
+        token = f"{prefix}:{secrets.token_urlsafe(12)}"
+        assert len(token.encode("utf-8")) <= 64
+        expires = (datetime.now(timezone.utc) + timedelta(hours=ttl_hours)).isoformat()
+        self.conn.execute(
+            "INSERT INTO telegram_callbacks(token, application_id, action, expires_at_utc) VALUES (?, ?, ?, ?)",
+            (token, application_id, action, expires),
+        )
+        self.conn.commit()
+        return token
+
+    def consume_callback_token(
+        self, token: str, now_utc: datetime
+    ) -> tuple[str, str, bool]:
+        row = self.conn.execute(
+            "SELECT application_id, action, expires_at_utc, consumed_at_utc FROM telegram_callbacks WHERE token = ?",
+            (token,),
+        ).fetchone()
+        if not row:
+            raise KeyError(f"Unknown callback token: {token}")
+        expires = datetime.fromisoformat(row["expires_at_utc"])
+        if now_utc > expires:
+            raise ValueError("Callback token expired")
+        if row["consumed_at_utc"] is not None:
+            return str(row["application_id"]), str(row["action"]), True
+        # Atomic single-use claim + revoke sibling tokens for the same application.
+        cur = self.conn.execute(
+            "UPDATE telegram_callbacks SET consumed_at_utc = ? WHERE token = ? AND consumed_at_utc IS NULL",
+            (now_utc.isoformat(), token),
+        )
+        if cur.rowcount == 0:
+            return str(row["application_id"]), str(row["action"]), True
+        self.conn.execute(
+            "UPDATE telegram_callbacks SET consumed_at_utc = ? WHERE application_id = ? AND consumed_at_utc IS NULL",
+            (now_utc.isoformat(), row["application_id"]),
+        )
+        self.conn.commit()
+        return str(row["application_id"]), str(row["action"]), False
+
+    def count_staged_today_utc(self, now_utc: datetime) -> int:
+        prefix = now_utc.strftime("%Y-%m-%d")
+        return int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM applications WHERE updated_at LIKE ? AND state IN ('PACKET_READY', 'AWAITING_APPROVAL', 'AWAITING_HUMAN_SUBMIT', 'APPLIED')",
+                (f"{prefix}%",),
+            ).fetchone()[0]
+        )
+
+    def mark_digest_sent(self, application_ids: list[str]) -> None:
+        now = _utc_now_iso()
+        for aid in application_ids:
+            self.conn.execute(
+                "UPDATE applications SET digest_sent_at = ? WHERE id = ?", (now, aid)
+            )
+        self.conn.commit()
+
+    def get_bot_state(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM bot_state WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_bot_state(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO bot_state(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        self.conn.commit()
+
+    def list_awaiting_approval(
+        self, *, unsent_only: bool = False
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        where = "a.state = 'AWAITING_APPROVAL'"
+        if unsent_only:
+            where += " AND a.digest_sent_at IS NULL"
+        rows = self.conn.execute(
+            f"""
+            SELECT a.id AS app_id, o.id AS opp_id
+              FROM applications a
+              JOIN opportunities o ON o.id = a.opportunity_id
+             WHERE {where}
+             ORDER BY o.fit_score DESC
+            """
+        ).fetchall()
+        return [(self.get_opportunity(r["opp_id"]), self.get_application(r["app_id"])) for r in rows]
+
+    def pipeline_stats(self) -> dict[str, int]:
+        stats: dict[str, int] = {
+            "opportunities_total": int(
+                self.conn.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0]
+            ),
+            "opportunities_open": int(
+                self.conn.execute("SELECT COUNT(*) FROM opportunities WHERE is_closed = 0").fetchone()[0]
+            ),
+        }
+        for row in self.conn.execute(
+            "SELECT state, COUNT(*) AS c FROM applications GROUP BY state"
+        ).fetchall():
+            stats[f"state_{row['state']}"] = int(row["c"])
+        for row in self.conn.execute(
+            "SELECT channel_tier, COUNT(*) AS c FROM opportunities GROUP BY channel_tier"
+        ).fetchall():
+            stats[f"tier_{row['channel_tier']}"] = int(row["c"])
+        return stats
