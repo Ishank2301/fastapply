@@ -36,9 +36,22 @@ def _parse_iso(ts: str | None) -> datetime | None:
         return None
 
 
-def _keyword_present(text: str, kw: str) -> bool:
-    escaped = re.escape(kw.lower().strip())
+_CASE_SENSITIVE_KWS = {"Go", "REST", "Node"}
+
+
+def _keyword_present(text: str, kw: str, *, raw_text: str | None = None) -> bool:
+    k = kw.strip()
+    if not k:
+        return False
+    if k in _CASE_SENSITIVE_KWS and raw_text is not None:
+        return bool(re.search(rf"(?<![A-Za-z0-9-]){re.escape(k)}(?![A-Za-z0-9-])", raw_text))
+    escaped = re.escape(k.lower())
     return bool(re.search(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", text))
+
+
+def _is_negated(text: str, kw: str) -> bool:
+    escaped = re.escape(kw.lower().strip())
+    return bool(re.search(rf"\b(?:not|no|non)\s+{escaped}\b", text))
 
 
 def score_opportunity(
@@ -49,16 +62,18 @@ def score_opportunity(
     has_warm_signal: bool = False,
 ) -> ScoreResult:
     clean_jd = sanitize_jd_html(opp.jd_text)
-    haystack = f"{opp.title}\n{opp.location_raw or ''}\n{clean_jd}".lower()
+    raw_haystack = f"{opp.title}\n{opp.location_raw or ''}\n{clean_jd}"
+    haystack = raw_haystack.lower()
 
     for bad in cfg.candidate_profile.exclude_keywords:
         if bad.strip() and _keyword_present(haystack, bad):
-            return ScoreResult(
-                total=0.0,
-                band="SKIP",
-                knockout_reason=f"exclude_keyword:{bad}",
-                breakdown={},
-            )
+            if not _is_negated(haystack, bad):
+                return ScoreResult(
+                    total=0.0,
+                    band="SKIP",
+                    knockout_reason=f"exclude_keyword:{bad}",
+                    breakdown={},
+                )
 
     if cfg.targeting.require_eor_or_contractor_ok:
         if opp.work_mode == "onsite_restricted":
@@ -78,7 +93,7 @@ def score_opportunity(
                 )
 
     kws = [k for k in cfg.candidate_profile.include_keywords if k.strip()]
-    matched_kws = [k for k in kws if _keyword_present(haystack, k)]
+    matched_kws = [k for k in kws if _keyword_present(haystack, k, raw_text=raw_haystack)]
     skills_fit = round(35.0 * (len(matched_kws) / len(kws)), 2) if kws else 17.5
 
     title_l = opp.title.lower()
@@ -89,6 +104,15 @@ def score_opportunity(
         exp_align = min(14.0, title_hits * 7.0)
     else:
         exp_align = 20.0
+
+    # Adjust alignment using candidate_profile.seniority_track.
+    track = cfg.candidate_profile.seniority_track
+    is_intern_title = bool(re.search(r"\b(intern|internship|trainee|apprentice)\b", title_l))
+    is_senior_title = bool(re.search(r"\b(staff|principal|director|vp|head of)\b", title_l))
+    if track == "mid_senior" and is_intern_title:
+        exp_align = max(0.0, exp_align - 12.0)
+    elif track == "intern_new_grad" and is_senior_title:
+        exp_align = max(0.0, exp_align - 12.0)
 
     flags: list[str] = []
     posted_dt = _parse_iso(opp.posted_at)
