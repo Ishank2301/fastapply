@@ -1,0 +1,14 @@
+[
+  {
+    "uuid": "rip-uuid-1",
+    "name": "Backend Engineer",
+    "url": "https://ats.rippling.com/orbit/jobs/rip-uuid-1",
+    "workLocation": {"label": "Bengaluru, India"}
+  },
+  {
+    "uuid": "rip-uuid-1",
+    "name": "Backend Engineer",
+    "url": "https://ats.rippling.com/orbit/jobs/rip-uuid-1?city=hyd",
+    "workLocation": {"label": "Hyderabad, India"}
+  }
+]
