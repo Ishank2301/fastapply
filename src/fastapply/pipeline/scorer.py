@@ -104,7 +104,9 @@ _INDIA_LOC_RE = re.compile(
     re.IGNORECASE,
 )
 _FOREIGN_RESTRICTED_REMOTE_RE = re.compile(
-    r"\b(us[- ]remote|remote[- ]?only\s*(?:us|uk|eu|canada)|us,\s*remote|canada[- ]remote|uk[- ]remote|eu[- ]remote|emea[- ]remote|americas[- ]remote|latam[- ]remote|north america|united states\s+remote|remote\s*-\s*(?:us|uk|eu|usa|canada|emea|americas))\b",
+    r"(?:\b(?:us|usa|uk|eu|emea|americas|latam|canada)[- ]remote\b"
+    r"|\bremote[- ]?(?:only)?\s*[-–,(:]?\s*(?:us|usa|united states|uk|united kingdom|eu|europe|emea|americas|latam|canada|brazil|france|germany|israel|japan|australia)\b"
+    r"|\bnorth america\b)",
     re.IGNORECASE,
 )
 _FOREIGN_LOC_RE = re.compile(
@@ -112,7 +114,7 @@ _FOREIGN_LOC_RE = re.compile(
     re.IGNORECASE,
 )
 _GLOBAL_REMOTE_RE = re.compile(
-    r"\b(worldwide|anywhere|global remote|remote\s*-\s*global|remote\s*-\s*worldwide|work from home|wfh|distributed|remote-friendly)\b",
+    r"\b(worldwide|anywhere|global remote|remote\s*[-–,]\s*global|remote\s*[-–,]\s*worldwide|work from home|wfh|distributed|remote-friendly)\b",
     re.IGNORECASE,
 )
 _RELOCATION_OFFER_RE = re.compile(
@@ -186,11 +188,12 @@ def score_opportunity(
     is_india = bool(_INDIA_LOC_RE.search(loc_raw)) or opp.work_mode == "remote_in"
     is_foreign_restricted_remote = bool(_FOREIGN_RESTRICTED_REMOTE_RE.search(loc_raw))
     is_foreign_loc = bool(_FOREIGN_LOC_RE.search(loc_raw))
+    explicit_global_remote = bool(_GLOBAL_REMOTE_RE.search(loc_raw))
     is_global_remote = (
         not is_foreign_restricted_remote
         and (
-            opp.work_mode == "remote_global"
-            or bool(_GLOBAL_REMOTE_RE.search(loc_raw))
+            explicit_global_remote
+            or (opp.work_mode == "remote_global" and not is_foreign_loc)
             or (_is_remote_location(loc_raw) and not is_foreign_loc)
         )
     )
