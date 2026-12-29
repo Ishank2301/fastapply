@@ -831,15 +831,30 @@ class Database:
         ).fetchone()
         return row is not None
 
+    def advance_history_id(self, new_hid: str) -> None:
+        raw = str(new_hid).strip()
+        if not (raw.isascii() and raw.isdigit()):
+            return
+        self.conn.execute(
+            """
+            INSERT INTO bot_state(key, value) VALUES ('gmail_history_id', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            WHERE bot_state.value GLOB '*[^0-9]*'
+               OR CAST(bot_state.value AS INTEGER) < CAST(excluded.value AS INTEGER)
+            """,
+            (raw,),
+        )
+        self.conn.commit()
+
     # --- Phase 2 Inbox Activity & Thread-Link Helpers ---
-    def record_activity_event(
+    def record_activity_event_with_status(
         self, event: TriageEvent, *, contact_id: str | None = None
-    ) -> str:
+    ) -> tuple[str, bool]:
         existing = self.conn.execute(
             "SELECT id FROM activity_events WHERE gmail_message_id = ?", (event.event_id,)
         ).fetchone()
         if existing:
-            return str(existing["id"])
+            return str(existing["id"]), False
         aid = str(uuid.uuid4())
         self.conn.execute(
             """
@@ -862,6 +877,12 @@ class Database:
             ),
         )
         self.conn.commit()
+        return aid, True
+
+    def record_activity_event(
+        self, event: TriageEvent, *, contact_id: str | None = None
+    ) -> str:
+        aid, _ = self.record_activity_event_with_status(event, contact_id=contact_id)
         return aid
 
     def find_application_by_thread_or_domain(
@@ -973,10 +994,10 @@ class Database:
         self.conn.commit()
         return cur.rowcount == 1
 
-    def release_notification_flush(self, event_id: str) -> None:
+    def release_notification_flush(self, event_id: str, expected_flushed_at: str) -> None:
         self.conn.execute(
-            "UPDATE pending_notifications SET flushed_at = NULL WHERE event_id = ?",
-            (event_id,),
+            "UPDATE pending_notifications SET flushed_at = NULL WHERE event_id = ? AND flushed_at = ?",
+            (event_id, expected_flushed_at),
         )
         self.conn.commit()
 
@@ -995,16 +1016,21 @@ class Database:
                    EXISTS(
                      SELECT 1 FROM outreach_events oe
                       WHERE oe.application_id = a.id
-                        AND oe.status IN ('sent', 'bounced')
+                        AND oe.status = 'sent'
                    ) AS has_referral_outreach,
                    EXISTS(
                      SELECT 1 FROM activity_events ae
                       WHERE ae.application_id = a.id
                         AND ae.category IN (
                           'REFERRAL_GRANTED', 'RECRUITER_SCREEN', 'OA_ASSESSMENT',
-                          'INTERVIEW_INVITE', 'OFFER', 'REJECTION'
+                          'INTERVIEW_INVITE', 'OFFER'
                         )
                    ) AS has_reply,
+                   EXISTS(
+                     SELECT 1 FROM activity_events ae
+                      WHERE ae.application_id = a.id
+                        AND ae.category = 'REJECTION'
+                   ) AS has_rejection,
                    EXISTS(
                      SELECT 1 FROM activity_events ae
                       WHERE ae.application_id = a.id
