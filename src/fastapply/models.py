@@ -41,6 +41,7 @@ class CandidateProfileConfig(BaseModel):
     min_match_score: float = Field(default=72.0, ge=0.0, le=100.0)
     ai_eval_contracts_ok: bool = False
     strict_seniority_knockout: bool = False
+    max_years_experience: int | None = Field(default=None, ge=0, le=30)
 
 
 class TargetingConfig(BaseModel):
