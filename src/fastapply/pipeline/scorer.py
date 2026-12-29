@@ -139,7 +139,9 @@ def score_opportunity(
 
     kws = [k for k in cfg.candidate_profile.include_keywords if k.strip()]
     matched_kws = [k for k in kws if _keyword_present(haystack, k, raw_text=raw_haystack)]
-    skills_fit = round(35.0 * (len(matched_kws) / len(kws)), 2) if kws else 17.5
+    # Matching 8+ distinct keywords from a broad domain list indicates full stack alignment.
+    denom = min(len(kws), 8)
+    skills_fit = round(min(35.0, 35.0 * (len(matched_kws) / denom)), 2) if denom else 17.5
 
     title_l = opp.title.lower()
     role_match = any(r.lower() in title_l for r in cfg.candidate_profile.target_roles)
@@ -153,7 +155,7 @@ def score_opportunity(
     # Adjust alignment using candidate_profile.seniority_track.
     track = cfg.candidate_profile.seniority_track
     is_intern_title = bool(re.search(r"\b(intern|internship|trainee|apprentice)\b", title_l))
-    is_senior_title = bool(re.search(r"\b(senior|sr\.?|lead|staff|principal|director|vp|head of|manager)\b", title_l))
+    is_senior_title = bool(re.search(r"\b(senior|sr\.?|lead|staff|principal|director|vp|head of|manager|iii|iv)\b", title_l))
     if track == "mid_senior" and is_intern_title:
         exp_align = max(0.0, exp_align - 12.0)
     elif track == "intern_new_grad":
