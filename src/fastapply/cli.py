@@ -725,3 +725,65 @@ def renew_watch(
         database.close()
 
 
+@app.command()
+def tune(
+    company: str = typer.Option(..., "--company", help="Target company name."),
+    title: str = typer.Option(..., "--title", help="Target role title."),
+    jd_file: Path | None = typer.Option(None, "--jd-file", help="Path to plain-text or HTML JD file."),
+    jd_text: str | None = typer.Option(None, "--jd-text", help="Inline job description text."),
+    apply_url: str = typer.Option("https://example.com/job", "--apply-url", help="Optional job URL."),
+    ledger: Path = typer.Option(Path("data/career_ledger.yaml"), "--ledger"),
+    config: Path = typer.Option(Path("config/fastapply_config.yaml"), "--config"),
+    out_dir: Path = typer.Option(Path("packets"), "--out-dir"),
+    max_projects: int = typer.Option(3, "--max-projects", min=1, max=6),
+    no_pdf: bool = typer.Option(False, "--no-pdf", help="Skip RenderCV PDF rendering."),
+) -> None:
+    """Tune your verified career ledger to a single JD and export an ATS-friendly 1-page packet + gap report."""
+    import json
+
+    if jd_file is not None:
+        raw_jd = jd_file.read_text(encoding="utf-8")
+    elif jd_text is not None:
+        raw_jd = jd_text
+    else:
+        raise typer.BadParameter("Provide either --jd-file or --jd-text.")
+
+    cfg = load_config(config)
+    truth_ledger = load_ledger(ledger)
+    from urllib.parse import urlsplit
+
+    dom = (urlsplit(apply_url).hostname or "company.example").lower()
+    opp = RawOpportunity(
+        company_name=company,
+        company_domain=dom,
+        title=title,
+        ats_platform="manual",
+        channel_tier=2,
+        apply_url=apply_url,
+        source_url=apply_url,
+        jd_text=raw_jd,
+        posted_at=datetime.now(timezone.utc).isoformat(),
+    )
+    score = score_opportunity(opp, cfg, now_utc=datetime.now(timezone.utc))
+    packet = build_packet(
+        opp,
+        score,
+        truth_ledger,
+        cfg,
+        out_dir,
+        render_pdf=not no_pdf,
+        max_projects=max_projects,
+    )
+    report = json.loads(Path(packet.ats_report_path).read_text(encoding="utf-8")) if packet.ats_report_path else {}
+    typer.echo(f"Packet: {packet.packet_dir}")
+    if packet.resume_pdf_path:
+        typer.echo(f"PDF: {packet.resume_pdf_path} (pages={report.get('ats_checks', {}).get('pdf_page_count')})")
+    elif packet.render_warning:
+        typer.echo(f"[warn] {packet.render_warning}")
+    typer.echo(f"ATS Keyword Coverage: {packet.ats_keyword_coverage_pct}%")
+    typer.echo(f"Matched Verified Skills: {', '.join(report.get('matched_verified_skills', [])) or '(none)'}")
+    typer.echo(f"Honest Skill Gaps (NOT added): {', '.join(report.get('missing_jd_keywords', [])) or '(none)'}")
+    typer.echo(f"ATS Report: {packet.ats_report_path}")
+
+
+
