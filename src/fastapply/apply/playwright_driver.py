@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import os
+import stat
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,6 +14,31 @@ from fastapply.apply.assist import (
     should_pause_step,
 )
 from fastapply.models import PrefillPlan
+
+
+def _validate_resume_pdf(
+    pdf_path_str: str,
+    *,
+    expected_sha256: str | None = None,
+    allowed_root: Path | None = None,
+) -> Path:
+    path = Path(pdf_path_str)
+    if path.suffix.lower() != ".pdf":
+        raise ValueError(f"Refusing non-PDF resume upload: {path.name!r}")
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"Resume PDF unreadable: {exc}") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("Refusing symlink or non-regular file for resume PDF upload.")
+    resolved = path.resolve()
+    if allowed_root is not None and not resolved.is_relative_to(allowed_root.resolve()):
+        raise ValueError("Resume PDF path is outside the allowed packets directory.")
+    if expected_sha256:
+        actual = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        if actual.lower() != expected_sha256.strip().lower():
+            raise ValueError("Resume PDF SHA-256 mismatch — aborting upload.")
+    return resolved
 
 
 @contextmanager
@@ -29,8 +57,14 @@ def _default_playwright_page() -> Iterator[Any]:
         try:
             yield page
         finally:
-            context.close()
-            browser.close()
+            try:
+                context.close()
+            except Exception:
+                pass
+            try:
+                browser.close()
+            except Exception:
+                pass
 
 
 def execute_prefill_playwright(
@@ -38,6 +72,9 @@ def execute_prefill_playwright(
     *,
     browser_launcher: Callable[[], Any] | None = None,
     screenshot_path: Path | None = None,
+    expected_resume_sha256: str | None = None,
+    allowed_resume_root: Path | None = None,
+    wait_for_human: Callable[[], None] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run strictly local, HTTPS-allowlisted assisted pre-fill; never clicks Submit."""
@@ -52,6 +89,17 @@ def execute_prefill_playwright(
         raise ValueError(
             f"Refusing navigation to unsafe or off-allowlist apply_url: {plan.apply_url!r}"
         )
+
+    validated_resume_paths: dict[str, str] = {}
+    for field in plan.fields:
+        if field.label == "resume_pdf":
+            validated_resume_paths[field.label] = str(
+                _validate_resume_pdf(
+                    field.value,
+                    expected_sha256=expected_resume_sha256,
+                    allowed_root=allowed_resume_root,
+                )
+            )
 
     blocked_requests: list[str] = []
     filled_fields: list[str] = []
@@ -68,7 +116,11 @@ def execute_prefill_playwright(
                 return
             route.continue_()
 
-        page.route("**/*", _route_guard)
+        ctx = getattr(page, "context", None)
+        if ctx is not None and callable(getattr(ctx, "route", None)):
+            ctx.route("**/*", _route_guard)
+        else:
+            page.route("**/*", _route_guard)
         page.goto(plan.apply_url, wait_until="domcontentloaded")
 
         initial_pause = should_pause_step(str(page.url), str(page.content()), allowed)
@@ -83,24 +135,35 @@ def execute_prefill_playwright(
                 "submitted": False,
             }
 
+        mid_pause: str | None = None
         for field in plan.fields:
             if field.locked:
                 skipped_locked += 1
                 continue
+            step_pause = should_pause_step(str(page.url), str(page.content()), allowed)
+            if step_pause is not None and step_pause != "final_submit_control_detected":
+                mid_pause = step_pause
+                break
             loc = page.locator(field.selector).first
             if loc.count() <= 0:
                 continue
             if field.label == "resume_pdf":
-                loc.set_input_files(field.value)
+                loc.set_input_files(validated_resume_paths[field.label])
             else:
                 loc.fill(field.value)
             filled_fields.append(field.label)
 
-        if screenshot_path is not None:
+        if screenshot_path is not None and mid_pause is None:
             screenshot_path.parent.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(screenshot_path), full_page=True)
 
-        final_pause = should_pause_step(str(page.url), str(page.content()), allowed) or "human_review_before_submit"
+        final_pause = (
+            mid_pause
+            or should_pause_step(str(page.url), str(page.content()), allowed)
+            or "human_review_before_submit"
+        )
+        if wait_for_human is not None:
+            wait_for_human()
         return {
             "status": "paused_for_human",
             "pause_reason": final_pause,
