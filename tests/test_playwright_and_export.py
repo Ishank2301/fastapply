@@ -78,10 +78,10 @@ class _FakePage:
         self.screenshots.append(path)
 
 
-def _sample_plan(apply_url: str = "https://jobs.ashbyhq.com/nova/123"):
+def _sample_plan(apply_url: str = "https://jobs.ashbyhq.com/nova/123", pdf_path: str = "/tmp/resume.pdf"):
     ledger = load_ledger(Path("data/career_ledger.example.yaml"))
     opp = {"ats_platform": "ashby", "apply_url": apply_url}
-    app = {"id": "app-1", "resume_pdf_path": "/tmp/resume.pdf"}
+    app = {"id": "app-1", "resume_pdf_path": pdf_path}
     return build_prefill_plan(opp, app, ledger)
 
 
@@ -95,7 +95,9 @@ def test_playwright_refuses_cloud_runtime_and_unsafe_urls():
         execute_prefill_playwright(bad_plan, env={})
 
 
-def test_playwright_blocks_off_allowlist_routes_and_halts_on_captcha():
+def test_playwright_blocks_off_allowlist_routes_and_halts_on_captcha(tmp_path: Path):
+    pdf = tmp_path / "resume.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
     page = _FakePage(
         url="https://jobs.ashbyhq.com/nova/123",
         html='<div class="g-recaptcha" data-sitekey="abc"></div><input type="text">',
@@ -111,7 +113,7 @@ def test_playwright_blocks_off_allowlist_routes_and_halts_on_captcha():
     def _launch():
         yield page
 
-    res = execute_prefill_playwright(_sample_plan(), browser_launcher=_launch, env={})
+    res = execute_prefill_playwright(_sample_plan(pdf_path=str(pdf)), browser_launcher=_launch, env={})
     assert res["status"] == "paused_for_human"
     assert res["pause_reason"] == "captcha_detected"
     assert res["submitted"] is False
@@ -122,6 +124,8 @@ def test_playwright_blocks_off_allowlist_routes_and_halts_on_captcha():
 
 
 def test_playwright_fills_unlocked_fields_and_never_clicks_submit(tmp_path: Path):
+    pdf = tmp_path / "resume.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
     page = _FakePage(
         url="https://jobs.ashbyhq.com/nova/123",
         html='<form><input name="_systemfield_name"><button type="submit">Submit application</button></form>',
@@ -132,7 +136,7 @@ def test_playwright_fills_unlocked_fields_and_never_clicks_submit(tmp_path: Path
         yield page
 
     shot = tmp_path / "proof.png"
-    res = execute_prefill_playwright(_sample_plan(), browser_launcher=_launch, screenshot_path=shot, env={})
+    res = execute_prefill_playwright(_sample_plan(pdf_path=str(pdf)), browser_launcher=_launch, screenshot_path=shot, env={})
     assert res["status"] == "paused_for_human"
     assert res["pause_reason"] == "final_submit_control_detected"
     assert res["submitted"] is False
