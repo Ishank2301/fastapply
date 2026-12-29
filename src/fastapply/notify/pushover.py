@@ -33,8 +33,9 @@ class PushoverClient:
             "priority": priority,
         }
         if priority == 2:
-            payload["retry"] = max(30, retry_s)
-            payload["expire"] = min(10800, expire_s)
+            retry = min(10800, max(30, retry_s))
+            payload["retry"] = retry
+            payload["expire"] = max(retry, min(10800, expire_s))
         if not self.app_token or not self.user_key:
             return {"dry_run": True, "payload": payload}
 
