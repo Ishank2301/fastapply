@@ -107,7 +107,6 @@ def draft_referral_sequence(
         else ledger.summary
     )
     timing = str(opp.get("timing_strategy") or "apply_plus_note")
-    city = ledger.location.split(",")[0].strip()
 
     if contact.role_persona == "founder":
         subject = f"{title}{req_ref} — relevant shipped work"
@@ -117,7 +116,7 @@ def draft_referral_sequence(
             f"Relevant proof: {highlight}\n\n"
             f"Open to a brief 10-minute chat this week?\n\n"
             f"Resume: {resume_public_url}\n"
-            f"Best,\n{ledger.full_name} ({city}, India)"
+            f"Best,\n{ledger.full_name} ({ledger.location})"
         )
     elif timing == "referral_first":
         subject = f"Quick question on {title}{req_ref}"
@@ -140,8 +139,8 @@ def draft_referral_sequence(
             f"Best,\n{ledger.full_name}"
         )
 
-    # Never fake "Re:" on initial touch.
-    subject = re.sub(r"^(?:re|fwd)\s*:\s*", "", subject.strip(), flags=re.IGNORECASE)
+    # Never fake "Re:" on initial touch and strip CRLF characters.
+    clean_subj = _sanitize_subject(re.sub(r"^(?:re|fwd)\s*:\s*", "", subject.strip(), flags=re.IGNORECASE))
     fu1_body = (
         f"Hi {first_name},\n\n"
         f"Following up once on the {title}{req_ref} role — happy to share a concise 2-line summary "
@@ -165,7 +164,7 @@ def draft_referral_sequence(
             application_id=app_id,
             contact_email=contact.email.lower(),
             sequence_step=0,
-            subject=_sanitize_plain(subject),
+            subject=clean_subj,
             body_plain=_sanitize_plain(body0),
             scheduled_for_utc=t0.isoformat(),
         ),
@@ -173,7 +172,7 @@ def draft_referral_sequence(
             application_id=app_id,
             contact_email=contact.email.lower(),
             sequence_step=1,
-            subject=f"Re: {_sanitize_plain(subject)}",
+            subject=f"Re: {clean_subj}",
             body_plain=_sanitize_plain(fu1_body),
             scheduled_for_utc=t1.isoformat(),
         ),
@@ -181,7 +180,7 @@ def draft_referral_sequence(
             application_id=app_id,
             contact_email=contact.email.lower(),
             sequence_step=2,
-            subject=f"Re: {_sanitize_plain(subject)}",
+            subject=f"Re: {clean_subj}",
             body_plain=_sanitize_plain(fu2_body),
             scheduled_for_utc=t2.isoformat(),
         ),
