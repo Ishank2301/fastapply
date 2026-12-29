@@ -85,13 +85,19 @@ class EnrichmentClient:
                     if resp.status_code >= 400:
                         errors.append(f"Hunter verify HTTP {resp.status_code}")
                     else:
-                        result = str(((resp.json().get("data") or {}).get("result") or "")).lower()
-                        if result == "deliverable":
-                            return "valid"
-                        if result == "undeliverable":
-                            return "invalid"
-                        if result == "risky" and not self.millionverifier_api_key:
-                            return "catch_all"
+                        try:
+                            data = resp.json()
+                        except ValueError:
+                            errors.append("Hunter verify invalid JSON")
+                            data = None
+                        if isinstance(data, dict):
+                            result = str(((data.get("data") or {}).get("result") or "")).lower()
+                            if result == "deliverable":
+                                return "valid"
+                            if result == "undeliverable":
+                                return "invalid"
+                            if result == "risky" and not self.millionverifier_api_key:
+                                return "catch_all"
                 except httpx.HTTPError as exc:
                     errors.append(f"Hunter verify network error ({type(exc).__name__})")
 
@@ -104,14 +110,20 @@ class EnrichmentClient:
                     if resp.status_code >= 400:
                         errors.append(f"MillionVerifier HTTP {resp.status_code}")
                     else:
-                        result = str(resp.json().get("result") or "").lower()
-                        if result == "ok":
-                            return "valid"
-                        if result == "catch_all":
-                            return "catch_all"
-                        if result in ("invalid", "disposable"):
-                            return "invalid"
-                        return "unverified"
+                        try:
+                            data = resp.json()
+                        except ValueError:
+                            errors.append("MillionVerifier invalid JSON")
+                            data = None
+                        if isinstance(data, dict):
+                            result = str(data.get("result") or "").lower()
+                            if result == "ok":
+                                return "valid"
+                            if result == "catch_all":
+                                return "catch_all"
+                            if result in ("invalid", "disposable"):
+                                return "invalid"
+                            return "unverified"
                 except httpx.HTTPError as exc:
                     errors.append(f"MillionVerifier network error ({type(exc).__name__})")
         finally:
@@ -214,9 +226,15 @@ class EnrichmentClient:
         public_contacts: list[ContactRecord] | None = None,
         country_code: str | None = None,
     ) -> list[ContactRecord]:
-        # Step 1: High-trust public contacts short-circuit paid API calls if already verified.
+        target_dom = company_domain.strip().lower()
         if public_contacts:
-            verified_public = [c for c in public_contacts if c.verification == "valid" and not c.do_not_contact]
+            verified_public = [
+                c
+                for c in public_contacts
+                if c.verification == "valid"
+                and not c.do_not_contact
+                and c.company_domain.strip().lower() == target_dom
+            ]
             if verified_public:
                 return sorted(verified_public, key=lambda c: _PERSONA_RANK.get(c.role_persona, 9))
 
