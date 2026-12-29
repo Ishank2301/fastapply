@@ -150,6 +150,39 @@ def _is_remote_location(loc_raw: str) -> bool:
     return bool(re.search(r"\b(remote|work from home|wfh|worldwide|anywhere|distributed)\b", loc_raw, re.IGNORECASE))
 
 
+_YOE_REQ_RE = re.compile(
+    r"\b(\d{1,2})\s*(?:\+|plus)?(?:\s*(?:-|–|—|to)\s*(\d{1,2}))?\s*(?:years?|yrs?)\s+"
+    r"(?:of\s+)?(?:[a-z0-9+.#/-]+\s+){0,4}(?:experience|exp\b)",
+    re.IGNORECASE,
+)
+_YOE_SKIP_CTX_RE = re.compile(
+    r"\b(?:founded|history|serving|innovation|master'?s|ph\.?d|m\.?tech|m\.?s\.?\s+with|nice to have|bonus)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_min_required_years(clean_jd: str) -> int | None:
+    """Return the highest minimum required years-of-experience across candidate requirement clauses."""
+    if not clean_jd:
+        return None
+    mins: list[int] = []
+    for m in _YOE_REQ_RE.finditer(clean_jd):
+        low = int(m.group(1))
+        if low > 20:
+            continue
+        clause_start = max(
+            clean_jd.rfind(".", 0, m.start()),
+            clean_jd.rfind(";", 0, m.start()),
+            clean_jd.rfind("\n", 0, m.start()),
+        ) + 1
+        prefix = clean_jd[clause_start:m.start()]
+        if _YOE_SKIP_CTX_RE.search(prefix):
+            continue
+        # Handle "0-3 years", "2-4 years", "5+ years", "6-8 yrs".
+        mins.append(low)
+    return max(mins) if mins else None
+
+
 def score_opportunity(
     opp: RawOpportunity,
     cfg: AppConfig,
@@ -184,6 +217,17 @@ def score_opportunity(
             knockout_reason="seniority_mismatch:senior_title",
             breakdown={},
         )
+
+    max_yoe = cfg.candidate_profile.max_years_experience
+    if max_yoe is not None:
+        min_req_yoe = extract_min_required_years(clean_jd)
+        if min_req_yoe is not None and min_req_yoe > max_yoe:
+            return ScoreResult(
+                total=0.0,
+                band="SKIP",
+                knockout_reason=f"experience_required:{min_req_yoe}y>{max_yoe}y",
+                breakdown={},
+            )
 
     is_india = bool(_INDIA_LOC_RE.search(loc_raw)) or opp.work_mode == "remote_in"
     is_foreign_restricted_remote = bool(_FOREIGN_RESTRICTED_REMOTE_RE.search(loc_raw))
