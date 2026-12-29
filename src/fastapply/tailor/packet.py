@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapply.models import AppConfig, CareerLedger, PacketArtifact, RawOpportunity, ScoreResult
+from fastapply.tailor.ats_tuner import inspect_pdf_ats_readiness, tune_resume_for_jd
 from fastapply.tailor.fact_linter import lint_generated_text
 from fastapply.tailor.renderer import build_rendercv_yaml, compile_resume_pdf
 from fastapply.tailor.sanitizer import sanitize_jd_html, wrap_untrusted_jd
@@ -128,6 +129,7 @@ def build_packet(
     *,
     render_pdf: bool = True,
     summary_override: str | None = None,
+    max_projects: int = 3,
 ) -> PacketArtifact:
     clean_jd = sanitize_jd_html(opp.jd_text)
     wrapped_jd = wrap_untrusted_jd(clean_jd)
@@ -135,10 +137,16 @@ def build_packet(
     title_clean = _clean_header_field(opp.title, 100)
     req_clean = _clean_header_field(opp.external_req_id or "", 40)
 
-    summary = summary_override if summary_override is not None else ledger.summary
-    selected_ids = _select_experiences(ledger, clean_jd)
-    highlight = _pick_best_highlight(ledger, clean_jd)
-    matched_skills = [s for s in sorted(ledger.verified_skills) if _keyword_present(clean_jd, s)]
+    tuned = tune_resume_for_jd(ledger, clean_jd, role_title=title_clean, max_projects=max_projects)
+    summary = summary_override if summary_override is not None else tuned.tailored_summary
+    selected_ids = tuned.selected_experience_ids or _select_experiences(ledger, clean_jd)
+    top_exp_id = selected_ids[0] if selected_ids else None
+    highlight = (
+        tuned.ordered_experience_highlights[top_exp_id][0]
+        if top_exp_id and tuned.ordered_experience_highlights.get(top_exp_id)
+        else _pick_best_highlight(ledger, clean_jd)
+    )
+    matched_skills = tuned.matched_verified_skills
     timing = choose_timing_strategy(opp)
     cover_note = _draft_cover_note(ledger, company_clean, title_clean, req_clean, highlight, matched_skills, cfg.identity.resume_public_url)
     referral_note = _draft_referral_note(ledger, company_clean, title_clean, req_clean, highlight, timing, cfg.identity.resume_public_url)
@@ -167,7 +175,7 @@ def build_packet(
         raise ValueError("Packet path escapes output directory.")
     pkt_dir.mkdir(parents=True, exist_ok=True)
 
-    yaml_content = build_rendercv_yaml(ledger, opp, summary, selected_ids)
+    yaml_content = build_rendercv_yaml(ledger, opp, summary, selected_ids, tuned_plan=tuned)
     yaml_path = pkt_dir / "resume.yaml"
     yaml_path.write_text(yaml_content, encoding="utf-8")
 
@@ -180,10 +188,18 @@ def build_packet(
         if pdf_path and pdf_path.exists():
             pdf_sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
 
+    pdf_checks = inspect_pdf_ats_readiness(pdf_path)
+    tuned.ats_checks.update(pdf_checks)
+    if pdf_checks.get("pdf_page_count") and pdf_checks["pdf_page_count"] > 1:
+        tuned.recommendations.append(
+            f"Compiled PDF is {pdf_checks['pdf_page_count']} pages — try --max-projects 2 to fit strictly on 1 page."
+        )
+
     cover_path = pkt_dir / "cover_note.txt"
     referral_path = pkt_dir / "referral_draft.txt"
     qa_path = pkt_dir / "qa_answers.json"
     jd_path = pkt_dir / "jd_snapshot.txt"
+    ats_path = pkt_dir / "ats_report.json"
 
     cover_path.write_text(cover_note, encoding="utf-8")
     referral_path.write_text(referral_note, encoding="utf-8")
@@ -193,6 +209,7 @@ def build_packet(
     qa_payload["score_band"] = score.band
     qa_path.write_text(json.dumps(qa_payload, indent=2), encoding="utf-8")
     jd_path.write_text(wrapped_jd, encoding="utf-8")
+    ats_path.write_text(json.dumps(tuned.to_report_dict(), indent=2), encoding="utf-8")
 
     return PacketArtifact(
         packet_dir=str(pkt_dir),
@@ -203,6 +220,8 @@ def build_packet(
         referral_draft_path=str(referral_path),
         qa_answers_path=str(qa_path),
         jd_snapshot_path=str(jd_path),
+        ats_report_path=str(ats_path),
+        ats_keyword_coverage_pct=tuned.keyword_coverage_pct,
         timing_strategy=timing,
         fact_lint_passed=True,
         render_warning=render_warning,
