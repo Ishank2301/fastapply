@@ -2,18 +2,53 @@ from __future__ import annotations
 
 import gzip
 import io
+import os
+import re
+import stat
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 from typing import Any
 
 MAX_DMARC_XML_BYTES = 2 * 1024 * 1024  # 2 MB decompressed safety cap
+_MAX_GZIP_HEADER_BYTES = 16 * 1024
+_COUNT_RE = re.compile(r"[0-9]{1,12}")
 
 
 def _decompress_capped(raw_stream: io.BufferedIOBase | io.RawIOBase | gzip.GzipFile, max_bytes: int) -> bytes:
-    data = raw_stream.read(max_bytes + 1)
+    try:
+        data = raw_stream.read(max_bytes + 1)
+    except (EOFError, zlib.error, OSError) as exc:
+        raise ValueError(f"Corrupted or truncated gzip DMARC report: {type(exc).__name__}") from None
     if len(data) > max_bytes:
-        raise ValueError(f"DMARC XML exceeded {max_bytes // (1024 * 1024)} MB decompressed safety limit.")
+        raise ValueError(f"DMARC XML exceeded {max(1, max_bytes // (1024 * 1024))} MB decompressed safety limit.")
     return data
+
+
+def _validate_gzip_header_bounded(raw_bytes: bytes, max_header: int = _MAX_GZIP_HEADER_BYTES) -> None:
+    if len(raw_bytes) < 10 or raw_bytes[:2] != b"\x1f\x8b":
+        raise ValueError("Invalid gzip header in DMARC report.")
+    flags = raw_bytes[3]
+    pos = 10
+    if flags & 0x04:  # FEXTRA
+        if pos + 2 > len(raw_bytes):
+            raise ValueError("Truncated gzip FEXTRA header.")
+        xlen = int.from_bytes(raw_bytes[pos : pos + 2], "little")
+        pos += 2 + xlen
+    if flags & 0x08:  # FNAME
+        end = raw_bytes.find(b"\x00", pos, min(len(raw_bytes), max_header + 1))
+        if end == -1:
+            raise ValueError("DMARC gzip FNAME header exceeded safety limit or truncated.")
+        pos = end + 1
+    if flags & 0x10:  # FCOMMENT
+        end = raw_bytes.find(b"\x00", pos, min(len(raw_bytes), max_header + 1))
+        if end == -1:
+            raise ValueError("DMARC gzip FCOMMENT header exceeded safety limit or truncated.")
+        pos = end + 1
+    if flags & 0x02:  # FHCRC
+        pos += 2
+    if pos > max_header or pos > len(raw_bytes):
+        raise ValueError("DMARC gzip header exceeded safety limit or truncated.")
 
 
 def _reject_unsafe_xml(data: bytes) -> None:
@@ -24,25 +59,32 @@ def _reject_unsafe_xml(data: bytes) -> None:
 
 
 def load_dmarc_xml_bytes(source: bytes | Path, *, max_bytes: int = MAX_DMARC_XML_BYTES) -> bytes:
-    """Safely load raw or gzipped DMARC XML bytes with a strict decompressed byte cap."""
+    """Safely load raw or gzipped DMARC XML bytes with O_NOFOLLOW, header bounds, and byte cap."""
     if isinstance(source, Path):
-        with source.open("rb") as fh:
-            prefix = fh.read(2)
-            fh.seek(0)
-            is_gz = source.suffix.lower() == ".gz" or prefix == b"\x1f\x8b"
-            if is_gz:
-                with gzip.GzipFile(fileobj=fh, mode="rb") as gz:
-                    data = _decompress_capped(gz, max_bytes)
-            else:
-                data = _decompress_capped(fh, max_bytes)
+        fd = os.open(str(source), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("Refusing non-regular file for DMARC report.")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_source = _decompress_capped(fh, max_bytes)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        is_gz = source.suffix.lower() == ".gz" or raw_source[:2] == b"\x1f\x8b"
     else:
-        if source[:2] == b"\x1f\x8b":
-            with gzip.GzipFile(fileobj=io.BytesIO(source), mode="rb") as gz:
-                data = _decompress_capped(gz, max_bytes)
-        else:
-            if len(source) > max_bytes:
-                raise ValueError(f"DMARC XML exceeded {max_bytes // (1024 * 1024)} MB decompressed safety limit.")
-            data = source
+        if len(source) > max_bytes:
+            raise ValueError(f"DMARC XML exceeded {max(1, max_bytes // (1024 * 1024))} MB decompressed safety limit.")
+        raw_source = source
+        is_gz = raw_source[:2] == b"\x1f\x8b"
+
+    if is_gz:
+        _validate_gzip_header_bounded(raw_source)
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_source), mode="rb") as gz:
+            data = _decompress_capped(gz, max_bytes)
+    else:
+        data = raw_source
     _reject_unsafe_xml(data)
     return data
 
@@ -102,7 +144,7 @@ def parse_dmarc_report(source: bytes | Path) -> dict[str, Any]:
         if _local_tag(child.tag) != "record":
             continue
         count_raw = _find_text(child, "row", "count")
-        count = int(count_raw) if count_raw.isdigit() else 0
+        count = int(count_raw) if _COUNT_RE.fullmatch(count_raw) else 0
         if count <= 0:
             continue
         src_ip = _find_text(child, "row", "source_ip")
