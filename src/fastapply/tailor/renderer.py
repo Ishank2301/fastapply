@@ -5,9 +5,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from typing import TYPE_CHECKING
+
 import yaml
 
 from fastapply.models import CareerLedger, RawOpportunity
+
+if TYPE_CHECKING:
+    from fastapply.tailor.ats_tuner import TunedResumePlan
 
 
 def build_rendercv_yaml(
@@ -15,23 +20,48 @@ def build_rendercv_yaml(
     opp: RawOpportunity,
     tailored_summary: str,
     selected_experience_ids: list[str],
+    *,
+    tuned_plan: TunedResumePlan | None = None,
 ) -> str:
-    selected_set = set(selected_experience_ids)
-    experiences = [
-        {
-            "company": exp.company,
-            "position": exp.title,
-            "location": exp.location,
-            "start_date": exp.start_date,
-            "end_date": exp.end_date,
-            "highlights": exp.highlights,
-        }
-        for exp in ledger.experiences
-        if not selected_set or exp.id in selected_set
-    ]
+    exp_by_id = {exp.id: exp for exp in ledger.experiences}
+    if selected_experience_ids:
+        ordered_exps = [exp_by_id[eid] for eid in selected_experience_ids if eid in exp_by_id]
+    else:
+        ordered_exps = list(ledger.experiences)
+
+    experiences = []
+    for exp in ordered_exps:
+        highlights = (
+            tuned_plan.ordered_experience_highlights.get(exp.id, exp.highlights)
+            if tuned_plan is not None
+            else exp.highlights
+        )
+        experiences.append(
+            {
+                "company": exp.company,
+                "position": exp.title,
+                "location": exp.location,
+                "start_date": exp.start_date,
+                "end_date": exp.end_date,
+                "highlights": highlights,
+            }
+        )
+
+    proj_by_id = {p.id: p for p in ledger.projects}
+    if tuned_plan is not None and tuned_plan.selected_project_ids:
+        ordered_projs = [proj_by_id[pid] for pid in tuned_plan.selected_project_ids if pid in proj_by_id]
+    else:
+        ordered_projs = list(ledger.projects)
+
     projects = []
-    for proj in ledger.projects:
-        entry: dict[str, object] = {"name": proj.name, "highlights": proj.highlights}
+    for proj in ordered_projs:
+        highlights = (
+            tuned_plan.ordered_project_highlights.get(proj.id, proj.highlights)
+            if tuned_plan is not None
+            else proj.highlights
+        )
+        title_str = f"[{proj.name}]({proj.url})" if proj.url else proj.name
+        entry: dict[str, object] = {"name": title_str, "highlights": highlights}
         date_str = f"{proj.start_date or ''} - {proj.end_date or ''}".strip(" -")
         if date_str:
             entry["date"] = date_str
@@ -49,29 +79,95 @@ def build_rendercv_yaml(
         for edu in ledger.education
     ]
     social = []
-    if ledger.github_url:
-        social.append({"network": "GitHub", "username": ledger.github_url.rstrip("/").split("/")[-1]})
     if ledger.linkedin_url:
         social.append({"network": "LinkedIn", "username": ledger.linkedin_url.rstrip("/").split("/")[-1]})
+    if ledger.github_url:
+        social.append({"network": "GitHub", "username": ledger.github_url.rstrip("/").split("/")[-1]})
+
+    custom_connections = []
+    if ledger.kaggle_url:
+        custom_connections.append(
+            {"fontawesome_icon": "chart-simple", "placeholder": "Kaggle", "url": ledger.kaggle_url}
+        )
+
+    if tuned_plan is not None and tuned_plan.grouped_skills:
+        skills_section = [
+            {"label": cat, "details": ", ".join(items)}
+            for cat, items in tuned_plan.grouped_skills
+        ]
+    else:
+        skills_section = [
+            {"label": "Verified Skills", "details": ", ".join(sorted(ledger.verified_skills))}
+        ]
+
+    sections: dict[str, object] = {
+        "summary": [tailored_summary],
+        "skills": skills_section,
+        "experience": experiences,
+        "projects": projects,
+        "education": education,
+    }
+    if ledger.certifications:
+        sections["certifications"] = [{"bullet": c} for c in ledger.certifications]
+    if ledger.achievements:
+        max_ach = 4 if tuned_plan is not None else len(ledger.achievements)
+        sections["achievements"] = [{"bullet": a} for a in ledger.achievements[:max_ach]]
 
     cv: dict[str, object] = {
         "name": ledger.full_name,
         "location": ledger.location,
         "email": ledger.email,
         "social_networks": social,
-        "sections": {
-            "summary": [tailored_summary],
-            "experience": experiences,
-            "projects": projects,
-            "education": education,
-            "skills": [{"label": "Verified Skills", "details": ", ".join(sorted(ledger.verified_skills))}],
-        },
+        "sections": sections,
     }
+    if ledger.phone:
+        cv["phone"] = ledger.phone
     if ledger.website_url:
         cv["website"] = ledger.website_url
+    if custom_connections:
+        cv["custom_connections"] = custom_connections
+
+    # Single-column, icon-free, ATS-parseable RenderCV v2 classic layout tuned for 1-page New Grad / Intern resumes.
+    design: dict[str, object] = {
+        "theme": "classic",
+        "page": {
+            "size": "us-letter",
+            "top_margin": "0.32in",
+            "bottom_margin": "0.32in",
+            "left_margin": "0.38in",
+            "right_margin": "0.38in",
+            "show_footer": False,
+            "show_top_note": False,
+        },
+        "header": {
+            "space_below_name": "0.2cm",
+            "space_below_connections": "0.25cm",
+            "connections": {
+                "show_icons": False,
+                "separator": " | ",
+                "space_between_connections": "0.18cm",
+            },
+        },
+        "typography": {
+            "line_spacing": "0.45em",
+            "font_size": {
+                "body": "8.3pt",
+                "name": "20pt",
+                "headline": "9pt",
+                "connections": "8.2pt",
+                "section_titles": "1.12em",
+            },
+        },
+        "sections": {
+            "allow_page_break": False,
+            "space_between_regular_entries": "0.42em",
+            "space_between_text_based_entries": "0.15em",
+            "show_time_spans_in": [],
+        },
+    }
 
     # RenderCV v2 disallows unknown top-level keys (only cv, design, locale, settings).
-    cv_doc = {"cv": cv, "design": {"theme": "classic"}}
+    cv_doc = {"cv": cv, "design": design}
     header = f"# target_company: {opp.company_name}\n# target_role: {opp.title}\n"
     return header + yaml.safe_dump(cv_doc, sort_keys=False, allow_unicode=True)
 
