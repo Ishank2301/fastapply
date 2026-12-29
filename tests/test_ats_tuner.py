@@ -265,5 +265,29 @@ def test_scorer_intern_new_grad_prefers_new_grad_over_intern_and_penalizes_senio
     new_grad = score_opportunity(RawOpportunity(title="AI Engineer - New Grad", **base), ig_cfg, now_utc=now)
     intern = score_opportunity(RawOpportunity(title="AI Engineer Intern", **base), ig_cfg, now_utc=now)
     senior = score_opportunity(RawOpportunity(title="Senior AI Engineer", **base), ig_cfg, now_utc=now)
+    level_iii = score_opportunity(RawOpportunity(title="Data Scientist III", **base), ig_cfg, now_utc=now)
     assert new_grad.breakdown["experience_alignment"] >= intern.breakdown["experience_alignment"]
     assert new_grad.total > senior.total
+    assert new_grad.total > level_iii.total
+
+    broad_cfg = ig_cfg.model_copy(
+        update={
+            "candidate_profile": ig_cfg.candidate_profile.model_copy(
+                update={
+                    "include_keywords": [
+                        "Python", "SQL", "PyTorch", "TensorFlow", "RAG", "LLM", "FastAPI",
+                        "Docker", "AWS", "FAISS", "ChromaDB", "Pinecone", "Keras", "OpenCV",
+                    ]
+                }
+            )
+        }
+    )
+    hit8 = score_opportunity(
+        RawOpportunity(
+            title="AI Engineer - New Grad",
+            **{**base, "jd_text": "Python SQL PyTorch TensorFlow RAG LLM FastAPI Docker"},
+        ),
+        broad_cfg,
+        now_utc=now,
+    )
+    assert hit8.breakdown["skills_fit"] == 35.0
