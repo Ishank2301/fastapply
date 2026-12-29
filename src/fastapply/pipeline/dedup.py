@@ -79,19 +79,42 @@ def _merge(primary: RawOpportunity, other: RawOpportunity) -> RawOpportunity:
 
 def deduplicate_batch(opps: list[RawOpportunity]) -> list[RawOpportunity]:
     groups: list[tuple[str, RawOpportunity]] = []
+    by_key: dict[str, int] = {}
+    by_bucket: dict[tuple[str, str], list[int]] = {}
+    clean_cache: dict[int, str] = {}
+
     for opp in opps:
         key = compute_canonical_key(opp)
-        matched_idx: int | None = None
-        for idx, (existing_key, existing_opp) in enumerate(groups):
-            if key == existing_key or _is_fuzzy_duplicate(existing_opp, opp):
-                matched_idx = idx
-                break
+        bucket_key = (opp.company_domain.lower(), normalize_title(opp.title))
+        matched_idx: int | None = by_key.get(key)
+        opp_clean: str | None = None
         if matched_idx is None:
+            candidates = by_bucket.get(bucket_key, [])
+            if candidates:
+                opp_clean = sanitize_jd_html(opp.jd_text).lower()
+                if opp_clean:
+                    for idx in candidates:
+                        existing_clean = clean_cache[idx]
+                        if existing_clean and SequenceMatcher(None, existing_clean, opp_clean).ratio() >= 0.88:
+                            matched_idx = idx
+                            break
+        if matched_idx is None:
+            new_idx = len(groups)
             groups.append((key, opp.model_copy(deep=True)))
+            by_key[key] = new_idx
+            by_bucket.setdefault(bucket_key, []).append(new_idx)
+            clean_cache[new_idx] = (
+                opp_clean if opp_clean is not None else sanitize_jd_html(opp.jd_text).lower()
+            )
             continue
         existing_key, existing_opp = groups[matched_idx]
         if _rank_key(opp) < _rank_key(existing_opp):
-            groups[matched_idx] = (key, _merge(opp, existing_opp))
+            merged = _merge(opp, existing_opp)
+            groups[matched_idx] = (key, merged)
+            by_key[key] = matched_idx
         else:
-            groups[matched_idx] = (existing_key, _merge(existing_opp, opp))
+            merged = _merge(existing_opp, opp)
+            groups[matched_idx] = (existing_key, merged)
+            by_key[key] = matched_idx
+        clean_cache[matched_idx] = sanitize_jd_html(merged.jd_text).lower()
     return [pair[1] for pair in groups]
