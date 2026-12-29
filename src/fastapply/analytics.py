@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapply.db import Database
@@ -9,7 +9,6 @@ from fastapply.db import Database
 _ACTIVE_FUNNEL_STATES: frozenset[str] = frozenset(
     {
         "APPLIED",
-        "REFERRAL_SENT",
         "IN_PROCESS",
         "OA",
         "INTERVIEW",
@@ -24,12 +23,25 @@ def _pct(num: int, den: int) -> float:
     return round((num / den) * 100.0, 1) if den > 0 else 0.0
 
 
+def _parse_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
 def _bucket_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
     applied = len(rows)
     replies = sum(
         1
         for r in rows
-        if r.get("has_reply") or r.get("state") in ("IN_PROCESS", "OA", "INTERVIEW", "OFFER", "REJECTED")
+        if r.get("has_reply") or r.get("state") in ("IN_PROCESS", "OA", "INTERVIEW", "OFFER")
+    )
+    rejections = sum(
+        1 for r in rows if r.get("has_rejection") or r.get("state") == "REJECTED"
     )
     interviews = sum(
         1
@@ -40,6 +52,7 @@ def _bucket_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "applied": applied,
         "replies": replies,
+        "rejections": rejections,
         "interviews": interviews,
         "offers": offers,
         "reply_rate_pct": _pct(replies, applied),
@@ -63,10 +76,28 @@ def compute_conversion_report(
     now_utc: datetime,
     window_days: int = 15,
 ) -> dict[str, Any]:
-    """Compute a windowed funnel report and re-targeting recommendations (zero-division safe)."""
-    cutoff = (now_utc - timedelta(days=window_days)).isoformat()
-    all_rows = db.analytics_rows(cutoff)
-    funnel_rows = [r for r in all_rows if r.get("state") in _ACTIVE_FUNNEL_STATES]
+    """Compute a windowed funnel report and re-targeting recommendations (zero-division & TZ safe)."""
+    ref_now = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
+    cutoff_dt = ref_now - timedelta(days=window_days)
+    # Query with a 1-day SQL slack so mixed-offset ISO strings are filtered accurately in UTC below.
+    sql_since = (cutoff_dt - timedelta(days=1)).isoformat()
+    all_rows_raw = db.analytics_rows(sql_since)
+
+    all_rows: list[dict[str, Any]] = []
+    for r in all_rows_raw:
+        anchor = _parse_utc(r.get("submitted_at") or r.get("updated_at"))
+        if anchor is not None and anchor >= cutoff_dt:
+            all_rows.append(r)
+
+    funnel_rows = [
+        r
+        for r in all_rows
+        if r.get("state") in _ACTIVE_FUNNEL_STATES
+        or (
+            r.get("state") == "WITHDRAWN"
+            and (r.get("has_interview_event") or r.get("has_offer_event"))
+        )
+    ]
 
     overall = _bucket_stats(funnel_rows)
     by_ats = _group_breakdown(funnel_rows, lambda r: (r.get("ats_platform") or "unknown").lower())
@@ -75,21 +106,23 @@ def compute_conversion_report(
     by_outreach_mode = _group_breakdown(
         funnel_rows, lambda r: "referral" if r.get("has_referral_outreach") else "cold"
     )
-    # Guarantee both keys exist for easy downstream comparison.
     by_outreach_mode.setdefault("referral", _bucket_stats([]))
     by_outreach_mode.setdefault("cold", _bucket_stats([]))
 
     recommendations: list[str] = []
     ref = by_outreach_mode["referral"]
     cold = by_outreach_mode["cold"]
-    if ref["applied"] >= 3 and (
-        ref["interview_rate_pct"] > cold["interview_rate_pct"]
-        or ref["reply_rate_pct"] > cold["reply_rate_pct"]
-    ):
-        recommendations.append(
-            f"Prioritize referral_first: referral apps converted at {ref['interview_rate_pct']}% interviews "
-            f"vs {cold['interview_rate_pct']}% cold."
-        )
+    if ref["applied"] >= 3 and cold["applied"] >= 1:
+        if ref["interview_rate_pct"] > cold["interview_rate_pct"]:
+            recommendations.append(
+                f"Prioritize referral_first: referral apps converted at {ref['interview_rate_pct']}% interviews "
+                f"vs {cold['interview_rate_pct']}% cold."
+            )
+        elif ref["reply_rate_pct"] > cold["reply_rate_pct"]:
+            recommendations.append(
+                f"Prioritize referral_first: referral apps drew {ref['reply_rate_pct']}% positive replies "
+                f"vs {cold['reply_rate_pct']}% cold."
+            )
     tier3 = by_tier.get("tier_3")
     if tier3 and tier3["applied"] >= 5 and tier3["interview_rate_pct"] < 5.0:
         recommendations.append(
@@ -116,7 +149,7 @@ def compute_conversion_report(
 
     return {
         "window_days": window_days,
-        "since_utc": cutoff,
+        "since_utc": cutoff_dt.isoformat(),
         "total_staged": len(all_rows),
         "overall": overall,
         "by_ats": by_ats,
