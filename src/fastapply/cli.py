@@ -61,9 +61,15 @@ def init(
     for src, dst in pairs:
         if src.exists() and not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
             if dst.name == ".env":
-                os.chmod(dst, 0o600)
+                try:
+                    fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    continue
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(src.read_bytes())
+            else:
+                shutil.copy2(src, dst)
             typer.echo(f"Created {dst} from {src}")
     database = Database(db)
     database.migrate()
