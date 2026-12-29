@@ -114,6 +114,7 @@ class GmailSender:
                 "body_plain": row["body_plain"],
                 "in_reply_to": row.get("in_reply_to"),
                 "references": row.get("references"),
+                "gmail_thread_id": row.get("gmail_thread_id"),
                 "jitter_minutes": jitter_min,
             }
             if dry_run or self._transport is None:
@@ -128,7 +129,8 @@ class GmailSender:
             except Exception:
                 db.release_outreach_claim(row["id"])
                 raise
-            thread_id = row.get("gmail_thread_id") or rfc_id
+            transport_tid = getattr(self._transport, "last_thread_id", None)
+            thread_id = row.get("gmail_thread_id") or transport_tid or rfc_id
             db.record_outreach_sent(row["id"], rfc_id, thread_id, now_utc.isoformat())
             sent_ids.append(row["id"])
 
