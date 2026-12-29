@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def load_dotenv_safe(path: Path = Path(".env")) -> int:
@@ -20,7 +23,7 @@ def load_dotenv_safe(path: Path = Path(".env")) -> int:
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip()
-        if not key:
+        if not _ENV_KEY_RE.fullmatch(key):
             continue
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
             val = val[1:-1]
