@@ -105,13 +105,21 @@ def test_foreign_onsite_blocked_without_relocation_and_allowed_with_relocation()
 def test_foreign_remote_restricted_is_knocked_out():
     now = datetime(2026, 12, 29, 6, 0, tzinfo=timezone.utc)
     cfg = _cfg()
-    us_rem = score_opportunity(
-        _opp(location_raw="US-Remote, Chicago, Atlanta", work_mode="remote_global"),
-        cfg,
-        now_utc=now,
-    )
-    assert us_rem.band == "SKIP"
-    assert us_rem.knockout_reason and "foreign" in us_rem.knockout_reason
+    for loc in (
+        "US-Remote, Chicago, Atlanta",
+        "Remote - Brazil",
+        "Remote, United Kingdom",
+        "Remote - United States",
+        "Remote (US)",
+        "USA - Remote",
+    ):
+        res = score_opportunity(
+            _opp(location_raw=loc, work_mode="remote_global"),
+            cfg,
+            now_utc=now,
+        )
+        assert res.band == "SKIP", loc
+        assert res.knockout_reason and "foreign" in res.knockout_reason, loc
 
 
 def test_strict_seniority_knockout_blocks_senior_sde2_iii_and_architect():
