@@ -153,11 +153,15 @@ def score_opportunity(
     # Adjust alignment using candidate_profile.seniority_track.
     track = cfg.candidate_profile.seniority_track
     is_intern_title = bool(re.search(r"\b(intern|internship|trainee|apprentice)\b", title_l))
-    is_senior_title = bool(re.search(r"\b(staff|principal|director|vp|head of)\b", title_l))
+    is_senior_title = bool(re.search(r"\b(senior|sr\.?|lead|staff|principal|director|vp|head of|manager)\b", title_l))
     if track == "mid_senior" and is_intern_title:
         exp_align = max(0.0, exp_align - 12.0)
-    elif track == "intern_new_grad" and is_senior_title:
-        exp_align = max(0.0, exp_align - 12.0)
+    elif track == "intern_new_grad":
+        if is_senior_title:
+            exp_align = max(0.0, exp_align - 12.0)
+        elif is_intern_title and exp_align > 3.0:
+            # Slightly prefer New Grad / FTE roles over internships while keeping strong internships high.
+            exp_align = round(exp_align - 2.0, 2)
 
     flags: list[str] = []
     posted_dt = _parse_iso(opp.posted_at)
