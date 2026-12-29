@@ -40,12 +40,14 @@ class CandidateProfileConfig(BaseModel):
     exclude_keywords: list[str] = Field(default_factory=list)
     min_match_score: float = Field(default=72.0, ge=0.0, le=100.0)
     ai_eval_contracts_ok: bool = False
+    strict_seniority_knockout: bool = False
 
 
 class TargetingConfig(BaseModel):
     geography_allowed: list[str]
     require_eor_or_contractor_ok: bool = True
     skip_germany_cold_email: bool = True
+    allow_foreign_onsite_with_relocation: bool = True
     comp_currency_floor: CompFloorConfig = Field(default_factory=CompFloorConfig)
 
 
