@@ -51,6 +51,8 @@ def evaluate_health(
         gap_hours = (now_utc - last_sync).total_seconds() / 3600.0
         if gap_hours > 6.0:
             alerts.append(f"Inbox silent gap >6h ({gap_hours:.1f}h since last sync).")
+    else:
+        alerts.append("Inbox never synced yet (last_inbox_sync_utc unset).")
 
     bounce_rate, sample = db.rolling_7d_bounce_rate(now_utc)
     paused = db.is_outbound_paused()
