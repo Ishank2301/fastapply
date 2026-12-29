@@ -308,19 +308,30 @@ class Database:
         from fastapply.pipeline.dedup import normalize_title
         from fastapply.tailor.sanitizer import sanitize_jd_html
 
+        if not opp.jd_text:
+            return None
         target_title = normalize_title(opp.title)
+        rows = self.conn.execute(
+            "SELECT id, canonical_key, title FROM opportunities WHERE lower(company_domain) = ? AND is_closed = 0",
+            (opp.company_domain.lower(),),
+        ).fetchall()
+        title_matches = [r for r in rows if normalize_title(r["title"]) == target_title]
+        if not title_matches:
+            return None
         target_jd = sanitize_jd_html(opp.jd_text).lower()
         if not target_jd:
             return None
-        rows = self.conn.execute(
-            "SELECT canonical_key, title, jd_snapshot_text FROM opportunities WHERE lower(company_domain) = ? AND is_closed = 0",
-            (opp.company_domain.lower(),),
-        ).fetchall()
-        for row in rows:
-            if normalize_title(row["title"]) != target_title:
+        for row in title_matches:
+            jd_row = self.conn.execute(
+                "SELECT jd_snapshot_text FROM opportunities WHERE id = ?", (row["id"],)
+            ).fetchone()
+            cand_jd = sanitize_jd_html((jd_row["jd_snapshot_text"] if jd_row else "") or "").lower()
+            if not cand_jd:
                 continue
-            cand_jd = sanitize_jd_html(row["jd_snapshot_text"] or "").lower()
-            if cand_jd and SequenceMatcher(None, cand_jd, target_jd).ratio() >= 0.88:
+            max_len = max(len(cand_jd), len(target_jd))
+            if abs(len(cand_jd) - len(target_jd)) / max_len > 0.15:
+                continue
+            if SequenceMatcher(None, cand_jd, target_jd).ratio() >= 0.88:
                 return str(row["canonical_key"])
         return None
 
