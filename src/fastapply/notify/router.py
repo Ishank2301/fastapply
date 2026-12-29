@@ -103,3 +103,56 @@ def route_event(
     if event.urgency == "P2":
         return "batched_p2"
     return "digest_p3"
+
+
+def flush_deferred_notifications(
+    db: Database,
+    tg: TelegramClient,
+    *,
+    now_utc: datetime,
+    quiet_hours: list[str],
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, object]:
+    """Flush quiet-hours deferred notifications atomically without double-sending."""
+    if not force and is_quiet_hours_ist(now_utc, quiet_hours):
+        return {"status": "skipped_quiet_hours", "flushed": 0, "event_ids": []}
+
+    pending = db.list_pending_notifications()
+    if not pending:
+        return {"status": "empty", "flushed": 0, "event_ids": []}
+
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "flushed": 0,
+            "would_flush": len(pending),
+            "event_ids": [str(r["event_id"]) for r in pending],
+        }
+
+    flushed_ids: list[str] = []
+    dry_ids: list[str] = []
+    for row in pending:
+        eid = str(row["event_id"])
+        if not db.mark_notification_flushed(eid, now_utc.isoformat()):
+            continue
+        try:
+            res = tg.send_message(str(row["message_text"]))
+        except Exception:
+            db.release_notification_flush(eid)
+            raise
+        if isinstance(res, dict) and res.get("dry_run"):
+            db.release_notification_flush(eid)
+            dry_ids.append(eid)
+            continue
+        flushed_ids.append(eid)
+
+    if dry_ids and not flushed_ids:
+        return {
+            "status": "dry_run",
+            "flushed": 0,
+            "would_flush": len(dry_ids),
+            "event_ids": dry_ids,
+        }
+    return {"status": "flushed", "flushed": len(flushed_ids), "event_ids": flushed_ids}
+
