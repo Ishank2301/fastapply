@@ -82,7 +82,7 @@ def test_rendercv_omits_extra_metadata_and_cleans_up(tmp_path: Path, monkeypatch
     assert "--dont-generate-html" in calls[0]
     assert "--dont-generate-png" in calls[0]
     assert "--dont-generate-markdown" in calls[0]
-    assert "--dont-generate-typst" in calls[0]
+    assert "--dont-generate-typst" not in calls[0]
     assert not list(tmp_path.glob("*.rendercv.yaml"))  # temp YAML removed
 
 
