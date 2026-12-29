@@ -36,8 +36,9 @@ def sync_inbox_delta(
     now_utc: datetime,
     provider: TriageProvider | None = None,
     trusted_self_emails: set[str] | None = None,
+    raise_on_error: bool = False,
 ) -> list[TriageEvent]:
-    """Poll Gmail historyId delta; advance cursor ONLY after batch succeeds cleanly."""
+    """Poll Gmail historyId delta; advance cursor monotonically ONLY after batch succeeds cleanly."""
     history_id = db.get_bot_state("gmail_history_id")
     try:
         messages, new_hid = fetcher.fetch_since(history_id)
@@ -49,11 +50,17 @@ def sync_inbox_delta(
             except Exception as retry_exc:
                 if _is_auth_error(retry_exc):
                     db.set_bot_state("oauth_ok", "0")
+                if raise_on_error:
+                    raise
                 return []
         elif _is_auth_error(exc):
             db.set_bot_state("oauth_ok", "0")
+            if raise_on_error:
+                raise
             return []
         else:
+            if raise_on_error:
+                raise
             return []
 
     events: list[TriageEvent] = []
@@ -85,40 +92,41 @@ def sync_inbox_delta(
 
         contact_row = db.get_contact_by_email(target_em) if target_em else None
         contact_id = contact_row["id"] if contact_row else None
-        db.record_activity_event(ev, contact_id=contact_id)
+        _, inserted = db.record_activity_event_with_status(ev, contact_id=contact_id)
 
-        # Resolve company domain from contact, matched application, or non-freemail sender domain.
-        company_domain = contact_row["company_domain"] if contact_row else None
-        if not company_domain and ev.application_id:
-            app_row = db.get_application(ev.application_id)
-            opp_row = db.get_opportunity(app_row["opportunity_id"])
-            company_domain = opp_row["company_domain"]
-        if not company_domain and "@" in target_em:
-            cand_dom = target_em.split("@", 1)[1].lower()
-            if cand_dom not in _NON_CORPORATE_DOMAINS:
-                company_domain = cand_dom
+        if inserted:
+            # Resolve company domain from contact, matched application, or non-freemail sender domain.
+            company_domain = contact_row["company_domain"] if contact_row else None
+            if not company_domain and ev.application_id:
+                app_row = db.get_application(ev.application_id)
+                opp_row = db.get_opportunity(app_row["opportunity_id"])
+                company_domain = opp_row["company_domain"]
+            if not company_domain and "@" in target_em:
+                cand_dom = target_em.split("@", 1)[1].lower()
+                if cand_dom not in _NON_CORPORATE_DOMAINS:
+                    company_domain = cand_dom
 
-        if ev.suppression.permanent_dnc and target_em:
-            db.set_contact_dnc(target_em, ev.category.lower())
-            db.suppress_pending_for_contact(target_em, ev.category.lower())
-            if ev.category == "HARD_BOUNCE":
-                db.mark_outreach_bounced_for_email(target_em)
-        elif ev.category == "OOO" and target_em and ev.suppression.ooo_return_date_utc:
-            ret_dt = datetime.fromisoformat(ev.suppression.ooo_return_date_utc)
-            resched = ret_dt + timedelta(days=2)
-            while resched.weekday() >= 5:
-                resched += timedelta(days=1)
-            db.reschedule_ooo_followups(target_em, resched.isoformat())
-        elif ev.suppression.cancel_pending_followups:
-            if ev.suppression.scope == "COMPANY" and company_domain:
-                db.suppress_pending_for_company(company_domain, ev.category.lower())
-            elif target_em:
+            if ev.suppression.permanent_dnc and target_em:
+                db.set_contact_dnc(target_em, ev.category.lower())
                 db.suppress_pending_for_contact(target_em, ev.category.lower())
+                if ev.category == "HARD_BOUNCE":
+                    db.mark_outreach_bounced_for_email(target_em)
+            elif ev.category == "OOO" and target_em and ev.suppression.ooo_return_date_utc:
+                ret_dt = datetime.fromisoformat(ev.suppression.ooo_return_date_utc)
+                resched = ret_dt + timedelta(days=2)
+                while resched.weekday() >= 5:
+                    resched += timedelta(days=1)
+                db.reschedule_ooo_followups(target_em, resched.isoformat())
+            elif ev.suppression.cancel_pending_followups:
+                if ev.suppression.scope == "COMPANY" and company_domain:
+                    db.suppress_pending_for_company(company_domain, ev.category.lower())
+                elif target_em:
+                    db.suppress_pending_for_contact(target_em, ev.category.lower())
 
         events.append(ev)
 
-    # Advance cursor & health timestamps ONLY after every message in the batch succeeded.
+    # Advance cursor monotonically & update health timestamps ONLY after batch succeeds.
     db.set_bot_state("oauth_ok", "1")
-    db.set_bot_state("gmail_history_id", str(new_hid))
+    db.advance_history_id(str(new_hid))
     db.set_bot_state("last_inbox_sync_utc", now_utc.isoformat())
     return events
