@@ -420,13 +420,13 @@ def send_queue(
 
     transport = None
     if not dry_run:
-        from fastapply.inbox.gmail_live import GmailLiveTransport, build_gmail_service
+        from fastapply.inbox.gmail_live import GmailApiError, GmailLiveTransport, build_gmail_service
 
         creds_path = os.environ.get("GOOGLE_CLIENT_SECRETS", "credentials.json")
         token_path = os.environ.get("GOOGLE_TOKEN_PATH", "token.json")
         try:
             service = build_gmail_service(creds_path, token_path)
-        except (RuntimeError, FileNotFoundError) as exc:
+        except (GmailApiError, RuntimeError, FileNotFoundError, ValueError, OSError) as exc:
             typer.echo(f"Live send unavailable: {exc}")
             raise typer.Exit(code=1)
         transport = GmailLiveTransport(service, cfg.identity.sending_email)
@@ -435,13 +435,19 @@ def send_queue(
     database.migrate()
     try:
         sender = GmailSender(transport=transport)
-        sent = sender.send_due_outreach(
-            database,
-            cfg,
-            now_utc=datetime.now(timezone.utc),
-            warmup_start_utc=w_dt,
-            dry_run=dry_run,
-        )
+        try:
+            sent = sender.send_due_outreach(
+                database,
+                cfg,
+                now_utc=datetime.now(timezone.utc),
+                warmup_start_utc=w_dt,
+                dry_run=dry_run,
+            )
+        except Exception as exc:
+            if getattr(exc, "status_code", None) == 401:
+                database.set_bot_state("oauth_ok", "0")
+            typer.echo(f"send_queue failed: {exc}")
+            raise typer.Exit(code=1)
         typer.echo(f"send_queue complete: processed={len(sent)} dry_run={dry_run}")
     finally:
         database.close()
@@ -464,7 +470,7 @@ def sync_inbox(
             typer.echo(f"sync-inbox dry-run (read-only): history_id={hid} last_sync={last_sync} oauth_ok={oauth_ok}")
             return
 
-        from fastapply.inbox.gmail_live import GmailLiveFetcher, build_gmail_service
+        from fastapply.inbox.gmail_live import GmailApiError, GmailLiveFetcher, build_gmail_service
         from fastapply.inbox.gmail_poller import sync_inbox_delta
 
         cfg = load_config(config) if config.exists() else None
@@ -472,16 +478,19 @@ def sync_inbox(
         token_path = os.environ.get("GOOGLE_TOKEN_PATH", "token.json")
         try:
             service = build_gmail_service(creds_path, token_path)
-        except (RuntimeError, FileNotFoundError) as exc:
-            typer.echo(f"Live inbox sync unavailable: {exc}")
+            trusted = {cfg.identity.sending_email, cfg.identity.portal_email} if cfg else None
+            events = sync_inbox_delta(
+                database,
+                GmailLiveFetcher(service),
+                now_utc=datetime.now(timezone.utc),
+                trusted_self_emails=trusted,
+                raise_on_error=True,
+            )
+        except (GmailApiError, RuntimeError, FileNotFoundError, ValueError, OSError) as exc:
+            if getattr(exc, "status_code", None) == 401:
+                database.set_bot_state("oauth_ok", "0")
+            typer.echo(f"Live inbox sync failed: {exc}")
             raise typer.Exit(code=1)
-        trusted = {cfg.identity.sending_email, cfg.identity.portal_email} if cfg else None
-        events = sync_inbox_delta(
-            database,
-            GmailLiveFetcher(service),
-            now_utc=datetime.now(timezone.utc),
-            trusted_self_emails=trusted,
-        )
         typer.echo(f"sync-inbox complete: events={len(events)}")
     finally:
         database.close()
@@ -514,7 +523,11 @@ def prefill(
         from fastapply.apply.playwright_driver import execute_prefill_playwright
 
         try:
-            res = execute_prefill_playwright(plan, screenshot_path=screenshot)
+            res = execute_prefill_playwright(
+                plan,
+                screenshot_path=screenshot,
+                expected_resume_sha256=app_row.get("resume_pdf_sha256"),
+            )
         except (RuntimeError, ValueError) as exc:
             typer.echo(f"Live pre-fill stopped: {exc}")
             raise typer.Exit(code=1)
@@ -540,8 +553,9 @@ def resume_outbound(
 @app.command()
 def health(
     db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+    dmarc_report: Path | None = typer.Option(None, "--dmarc-report", help="Optional DMARC rua XML/gz report to include."),
 ) -> None:
-    """Evaluate OAuth canary, Gmail watch TTL, inbox silent gap, and rolling 7d bounce breaker health."""
+    """Evaluate OAuth canary, Gmail watch TTL, inbox silent gap, bounce breaker, and optional DMARC health."""
     from fastapply.notify.router import evaluate_health
 
     database = Database(db)
@@ -549,18 +563,38 @@ def health(
     try:
         oauth_ok = (database.get_bot_state("oauth_ok") or "1") == "1"
         watch_raw = database.get_bot_state("watch_expiry_utc")
-        watch_dt = datetime.fromisoformat(watch_raw.replace("Z", "+00:00")) if watch_raw else None
+        extra_alerts: list[str] = []
+        watch_dt = None
+        if watch_raw:
+            try:
+                watch_dt = datetime.fromisoformat(watch_raw.replace("Z", "+00:00"))
+            except ValueError:
+                extra_alerts.append(f"Malformed watch_expiry_utc stored in bot_state: {watch_raw!r}")
+
+        dmarc_fail_rate: float | None = None
+        if dmarc_report is not None:
+            from fastapply.referral.dmarc import parse_dmarc_report
+
+            try:
+                dmarc_fail_rate = float(parse_dmarc_report(dmarc_report)["fail_rate_pct"])
+            except (ValueError, OSError) as exc:
+                extra_alerts.append(f"DMARC report check failed: {exc}")
+
         status = evaluate_health(
             database,
             now_utc=datetime.now(timezone.utc),
             oauth_ok=oauth_ok,
             watch_expiry_utc=watch_dt,
+            dmarc_fail_rate_pct=dmarc_fail_rate,
         )
-        typer.echo(f"healthy: {str(status.healthy).lower()}")
-        typer.echo(f"urgency: {status.urgency}")
+        all_alerts = [*extra_alerts, *status.alerts]
+        healthy = status.healthy and not extra_alerts
+        urgency = "P3" if healthy else "P0"
+        typer.echo(f"healthy: {str(healthy).lower()}")
+        typer.echo(f"urgency: {urgency}")
         typer.echo(f"bounce_rate_7d: {status.bounce_rate_7d}% (n={status.bounce_sample_7d})")
         typer.echo(f"outbound_paused: {status.outbound_paused}")
-        for alert in status.alerts:
+        for alert in all_alerts:
             typer.echo(f"alert: {alert}")
     finally:
         database.close()
@@ -671,20 +705,21 @@ def renew_watch(
         typer.echo("Missing Pub/Sub topic: pass --topic or set GMAIL_PUBSUB_TOPIC.")
         raise typer.Exit(code=1)
 
-    from fastapply.inbox.gmail_live import build_gmail_service, renew_gmail_watch
+    from fastapply.inbox.gmail_live import GmailApiError, build_gmail_service, renew_gmail_watch
 
     creds_path = os.environ.get("GOOGLE_CLIENT_SECRETS", "credentials.json")
     token_path = os.environ.get("GOOGLE_TOKEN_PATH", "token.json")
-    try:
-        service = build_gmail_service(creds_path, token_path)
-    except (RuntimeError, FileNotFoundError) as exc:
-        typer.echo(f"renew-watch unavailable: {exc}")
-        raise typer.Exit(code=1)
-
     database = Database(db)
     database.migrate()
     try:
-        expiry = renew_gmail_watch(service, database, topic_name=resolved_topic)
+        try:
+            service = build_gmail_service(creds_path, token_path)
+            expiry = renew_gmail_watch(service, database, topic_name=resolved_topic)
+        except (GmailApiError, RuntimeError, FileNotFoundError, ValueError, OSError) as exc:
+            if getattr(exc, "status_code", None) == 401:
+                database.set_bot_state("oauth_ok", "0")
+            typer.echo(f"renew-watch unavailable: {exc}")
+            raise typer.Exit(code=1)
         typer.echo(f"Gmail watch renewed until {expiry}")
     finally:
         database.close()
