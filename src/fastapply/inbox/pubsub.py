@@ -28,14 +28,29 @@ def handle_pubsub_push(
     *,
     now_utc: datetime,
     claimed_email: str | None = None,
+    verified_claims: dict[str, Any] | None = None,
     verify_sender: bool = True,
     expected_mailbox: str | None = None,
     provider: TriageProvider | None = None,
     trusted_self_emails: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Process a Gmail Cloud Pub/Sub push notification with sender check and monotonic historyId dedupe."""
+    """Process a Gmail Cloud Pub/Sub push notification.
+
+    Security contract: any HTTP wrapper exposing this function MUST first verify
+    the Google Pub/Sub OIDC Bearer JWT (signature, `aud`, `exp`, `email_verified`)
+    before passing `claimed_email` or `verified_claims`.
+    """
     if verify_sender:
-        if (claimed_email or "").strip().lower() != GMAIL_PUSH_SENDER:
+        if verified_claims is not None:
+            email_val = str(verified_claims.get("email") or "").strip().lower()
+            if verified_claims.get("email_verified") is not True or email_val != GMAIL_PUSH_SENDER:
+                return {
+                    "status": "rejected",
+                    "reason": "unauthorized_sender",
+                    "http_status": 403,
+                    "events_count": 0,
+                }
+        elif (claimed_email or "").strip().lower() != GMAIL_PUSH_SENDER:
             return {
                 "status": "rejected",
                 "reason": "unauthorized_sender",
@@ -55,10 +70,10 @@ def handle_pubsub_push(
 
     try:
         payload = _decode_push_data(data_b64.strip())
-        hid_raw = payload.get("historyId")
-        if hid_raw is None or not str(hid_raw).isdigit():
-            raise ValueError("Missing numeric historyId")
-        incoming_hid = int(str(hid_raw))
+        hid_str = str(payload.get("historyId") or "").strip()
+        if not (hid_str.isascii() and hid_str.isdigit()):
+            raise ValueError("Missing ASCII numeric historyId")
+        incoming_hid = int(hid_str)
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return {
             "status": "rejected",
@@ -69,7 +84,7 @@ def handle_pubsub_push(
 
     if expected_mailbox:
         push_mb = str(payload.get("emailAddress") or "").strip().lower()
-        if push_mb and push_mb != expected_mailbox.strip().lower():
+        if push_mb != expected_mailbox.strip().lower():
             return {
                 "status": "rejected",
                 "reason": "unexpected_mailbox",
@@ -77,8 +92,8 @@ def handle_pubsub_push(
                 "events_count": 0,
             }
 
-    stored_raw = db.get_bot_state("gmail_history_id")
-    if stored_raw and stored_raw.isdigit() and incoming_hid <= int(stored_raw):
+    stored_raw = (db.get_bot_state("gmail_history_id") or "").strip()
+    if stored_raw and stored_raw.isascii() and stored_raw.isdigit() and incoming_hid <= int(stored_raw):
         return {
             "status": "noop_duplicate",
             "http_status": 200,
@@ -86,13 +101,25 @@ def handle_pubsub_push(
             "events_count": 0,
         }
 
-    events = sync_inbox_delta(
-        db,
-        fetcher,
-        now_utc=now_utc,
-        provider=provider,
-        trusted_self_emails=trusted_self_emails,
-    )
+    try:
+        events = sync_inbox_delta(
+            db,
+            fetcher,
+            now_utc=now_utc,
+            provider=provider,
+            trusted_self_emails=trusted_self_emails,
+            raise_on_error=True,
+        )
+    except Exception as exc:
+        status_code = getattr(exc, "status_code", None)
+        http_status = 401 if status_code == 401 else 503
+        return {
+            "status": "error",
+            "reason": "auth_error" if http_status == 401 else "sync_failed",
+            "http_status": http_status,
+            "events_count": 0,
+        }
+
     return {
         "status": "synced",
         "http_status": 200,
