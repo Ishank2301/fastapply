@@ -50,6 +50,8 @@ def _strip_html_once(raw: str) -> str:
     for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
         comment.extract()
     for el in list(soup.find_all(True)):
+        if el.attrs is None:
+            continue
         style = str(el.get("style") or "")
         if style and _is_hidden_style(style):
             el.decompose()
