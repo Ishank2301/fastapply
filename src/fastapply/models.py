@@ -149,11 +149,14 @@ class CareerLedger(BaseModel):
     github_url: str | None = None
     linkedin_url: str | None = None
     website_url: str | None = None
+    kaggle_url: str | None = None
     location: str
     summary: str
     experiences: list[ExperienceEntry]
     projects: list[ProjectEntry] = Field(default_factory=list)
     education: list[EducationEntry] = Field(default_factory=list)
+    certifications: list[str] = Field(default_factory=list)
+    achievements: list[str] = Field(default_factory=list)
     verified_skills: set[str]
     locked_answers: LockedAnswers
     prohibited_claims: list[str] = Field(default_factory=list)
@@ -224,6 +227,8 @@ class PacketArtifact(BaseModel):
     referral_draft_path: str
     qa_answers_path: str
     jd_snapshot_path: str
+    ats_report_path: str | None = None
+    ats_keyword_coverage_pct: float | None = None
     timing_strategy: Literal["referral_first", "apply_plus_note", "direct_only"]
     fact_lint_passed: bool
     render_warning: str | None = None
