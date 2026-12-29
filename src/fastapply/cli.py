@@ -410,9 +410,6 @@ def send_queue(
     """Process due approved referral emails enforcing organic ramp, cooldowns, and bounce breaker."""
     from fastapply.referral.gmail_sender import GmailSender, check_oauth_mode_warning
 
-    if not dry_run:
-        typer.echo("Live Gmail API sending requires optional extra: pip install '.[gmail]' and wired OAuth transport.")
-        raise typer.Exit(code=1)
     cfg = load_config(config)
     warn = check_oauth_mode_warning(cfg.identity.oauth_mode)
     if warn:
@@ -420,24 +417,39 @@ def send_queue(
     w_dt = datetime.fromisoformat(warmup_start.replace("Z", "+00:00"))
     if w_dt.tzinfo is None:
         w_dt = w_dt.replace(tzinfo=timezone.utc)
+
+    transport = None
+    if not dry_run:
+        from fastapply.inbox.gmail_live import GmailLiveTransport, build_gmail_service
+
+        creds_path = os.environ.get("GOOGLE_CLIENT_SECRETS", "credentials.json")
+        token_path = os.environ.get("GOOGLE_TOKEN_PATH", "token.json")
+        try:
+            service = build_gmail_service(creds_path, token_path)
+        except (RuntimeError, FileNotFoundError) as exc:
+            typer.echo(f"Live send unavailable: {exc}")
+            raise typer.Exit(code=1)
+        transport = GmailLiveTransport(service, cfg.identity.sending_email)
+
     database = Database(db)
     database.migrate()
     try:
-        sender = GmailSender(transport=None)
+        sender = GmailSender(transport=transport)
         sent = sender.send_due_outreach(
             database,
             cfg,
             now_utc=datetime.now(timezone.utc),
             warmup_start_utc=w_dt,
-            dry_run=True,
+            dry_run=dry_run,
         )
-        typer.echo(f"send_queue complete: processed={len(sent)} dry_run=True")
+        typer.echo(f"send_queue complete: processed={len(sent)} dry_run={dry_run}")
     finally:
         database.close()
 
 
 @app.command("sync-inbox")
 def sync_inbox(
+    config: Path = typer.Option(Path("config/fastapply_config.yaml"), "--config"),
     db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
     dry_run: bool = typer.Option(True, "--dry-run/--live"),
 ) -> None:
@@ -451,8 +463,26 @@ def sync_inbox(
             oauth_ok = database.get_bot_state("oauth_ok") or "unknown"
             typer.echo(f"sync-inbox dry-run (read-only): history_id={hid} last_sync={last_sync} oauth_ok={oauth_ok}")
             return
-        typer.echo("Live Gmail API polling requires optional extra: pip install '.[gmail]' and OAuth credentials.")
-        raise typer.Exit(code=1)
+
+        from fastapply.inbox.gmail_live import GmailLiveFetcher, build_gmail_service
+        from fastapply.inbox.gmail_poller import sync_inbox_delta
+
+        cfg = load_config(config) if config.exists() else None
+        creds_path = os.environ.get("GOOGLE_CLIENT_SECRETS", "credentials.json")
+        token_path = os.environ.get("GOOGLE_TOKEN_PATH", "token.json")
+        try:
+            service = build_gmail_service(creds_path, token_path)
+        except (RuntimeError, FileNotFoundError) as exc:
+            typer.echo(f"Live inbox sync unavailable: {exc}")
+            raise typer.Exit(code=1)
+        trusted = {cfg.identity.sending_email, cfg.identity.portal_email} if cfg else None
+        events = sync_inbox_delta(
+            database,
+            GmailLiveFetcher(service),
+            now_utc=datetime.now(timezone.utc),
+            trusted_self_emails=trusted,
+        )
+        typer.echo(f"sync-inbox complete: events={len(events)}")
     finally:
         database.close()
 
@@ -462,6 +492,7 @@ def prefill(
     application_id: str = typer.Argument(..., help="Application UUID from CRM."),
     ledger: Path = typer.Option(Path("data/career_ledger.yaml"), "--ledger"),
     db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+    screenshot: Path | None = typer.Option(None, "--screenshot", help="Optional pre-submit screenshot path."),
     dry_run: bool = typer.Option(True, "--dry-run/--live"),
 ) -> None:
     """Build or run a strictly local, CAPTCHA-pausing assisted-apply pre-fill plan."""
@@ -480,8 +511,14 @@ def prefill(
         if dry_run:
             typer.echo(json.dumps(execute_prefill_dry_run(plan), indent=2))
             return
-        typer.echo("Live local Playwright pre-fill requires optional extra: pip install '.[assist]'.")
-        raise typer.Exit(code=1)
+        from fastapply.apply.playwright_driver import execute_prefill_playwright
+
+        try:
+            res = execute_prefill_playwright(plan, screenshot_path=screenshot)
+        except (RuntimeError, ValueError) as exc:
+            typer.echo(f"Live pre-fill stopped: {exc}")
+            raise typer.Exit(code=1)
+        typer.echo(json.dumps(res, indent=2))
     finally:
         database.close()
 
@@ -504,14 +541,21 @@ def resume_outbound(
 def health(
     db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
 ) -> None:
-    """Evaluate OAuth canary, inbox silent gap, and rolling 7d bounce breaker health."""
+    """Evaluate OAuth canary, Gmail watch TTL, inbox silent gap, and rolling 7d bounce breaker health."""
     from fastapply.notify.router import evaluate_health
 
     database = Database(db)
     database.migrate()
     try:
         oauth_ok = (database.get_bot_state("oauth_ok") or "1") == "1"
-        status = evaluate_health(database, now_utc=datetime.now(timezone.utc), oauth_ok=oauth_ok)
+        watch_raw = database.get_bot_state("watch_expiry_utc")
+        watch_dt = datetime.fromisoformat(watch_raw.replace("Z", "+00:00")) if watch_raw else None
+        status = evaluate_health(
+            database,
+            now_utc=datetime.now(timezone.utc),
+            oauth_ok=oauth_ok,
+            watch_expiry_utc=watch_dt,
+        )
         typer.echo(f"healthy: {str(status.healthy).lower()}")
         typer.echo(f"urgency: {status.urgency}")
         typer.echo(f"bounce_rate_7d: {status.bounce_rate_7d}% (n={status.bounce_sample_7d})")
@@ -520,4 +564,129 @@ def health(
             typer.echo(f"alert: {alert}")
     finally:
         database.close()
+
+
+@app.command("flush-notifications")
+def flush_notifications(
+    config: Path = typer.Option(Path("config/fastapply_config.yaml"), "--config"),
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+    force: bool = typer.Option(False, "--force", help="Flush even during quiet hours IST."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview queued notifications without sending."),
+) -> None:
+    """Flush quiet-hours deferred Telegram notifications atomically."""
+    from fastapply.notify.router import flush_deferred_notifications
+
+    cfg = load_config(config)
+    env_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    env_chat = os.environ.get("TELEGRAM_CHAT_ID")
+    live = (not dry_run) and bool(env_token and env_chat)
+    tg = TelegramClient(
+        bot_token=env_token if live else None,
+        chat_id=env_chat if live else None,
+    )
+    database = Database(db)
+    database.migrate()
+    try:
+        res = flush_deferred_notifications(
+            database,
+            tg,
+            now_utc=datetime.now(timezone.utc),
+            quiet_hours=cfg.notifications.quiet_hours_ist,
+            force=force,
+            dry_run=dry_run,
+        )
+        extra = f" would_flush={res['would_flush']}" if "would_flush" in res else ""
+        typer.echo(f"flush-notifications: status={res['status']} flushed={res['flushed']}{extra}")
+    finally:
+        database.close()
+
+
+@app.command()
+def analytics(
+    days: int = typer.Option(15, "--days", min=1, max=365, help="Lookback window in days."),
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+    out: Path | None = typer.Option(None, "--out", help="Optional Markdown report output path."),
+) -> None:
+    """Compute windowed conversion analytics and re-targeting recommendations."""
+    from fastapply.analytics import compute_conversion_report, format_analytics_markdown
+
+    database = Database(db)
+    database.migrate()
+    try:
+        report = compute_conversion_report(database, now_utc=datetime.now(timezone.utc), window_days=days)
+        md = format_analytics_markdown(report)
+        if out is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(md, encoding="utf-8")
+            typer.echo(f"Wrote analytics report to {out}")
+        else:
+            typer.echo(md)
+    finally:
+        database.close()
+
+
+@app.command("dmarc-check")
+def dmarc_check(
+    report_path: Path = typer.Argument(..., help="Path to DMARC rua .xml or .xml.gz report."),
+) -> None:
+    """Safely parse a DMARC rua aggregate XML/gzip report (2 MB cap, XXE blocked)."""
+    import json
+    from fastapply.referral.dmarc import parse_dmarc_report
+
+    try:
+        summary = parse_dmarc_report(report_path)
+    except (ValueError, OSError) as exc:
+        typer.echo(f"DMARC report rejected: {exc}")
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command("export-reactive")
+def export_reactive(
+    ledger: Path = typer.Option(Path("data/career_ledger.yaml"), "--ledger"),
+    out: Path | None = typer.Option(None, "--out", help="Optional output JSON path."),
+) -> None:
+    """Export CareerLedger to Reactive Resume v6 JSON (omits locked_answers and prohibited_claims)."""
+    import json
+    from fastapply.tailor.reactive_export import export_reactive_resume_json
+
+    truth_ledger = load_ledger(ledger)
+    payload = json.dumps(export_reactive_resume_json(truth_ledger), indent=2)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload, encoding="utf-8")
+        typer.echo(f"Exported Reactive Resume v6 JSON to {out}")
+    else:
+        typer.echo(payload)
+
+
+@app.command("renew-watch")
+def renew_watch(
+    topic: str | None = typer.Option(None, "--topic", help="GCP Pub/Sub topic (or set GMAIL_PUBSUB_TOPIC)."),
+    db: Path = typer.Option(Path("data/fastapply.db"), "--db"),
+) -> None:
+    """Renew Gmail users.watch Pub/Sub subscription and persist watch_expiry_utc."""
+    resolved_topic = (topic or os.environ.get("GMAIL_PUBSUB_TOPIC") or "").strip()
+    if not resolved_topic:
+        typer.echo("Missing Pub/Sub topic: pass --topic or set GMAIL_PUBSUB_TOPIC.")
+        raise typer.Exit(code=1)
+
+    from fastapply.inbox.gmail_live import build_gmail_service, renew_gmail_watch
+
+    creds_path = os.environ.get("GOOGLE_CLIENT_SECRETS", "credentials.json")
+    token_path = os.environ.get("GOOGLE_TOKEN_PATH", "token.json")
+    try:
+        service = build_gmail_service(creds_path, token_path)
+    except (RuntimeError, FileNotFoundError) as exc:
+        typer.echo(f"renew-watch unavailable: {exc}")
+        raise typer.Exit(code=1)
+
+    database = Database(db)
+    database.migrate()
+    try:
+        expiry = renew_gmail_watch(service, database, topic_name=resolved_topic)
+        typer.echo(f"Gmail watch renewed until {expiry}")
+    finally:
+        database.close()
+
 
