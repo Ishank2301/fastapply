@@ -81,13 +81,32 @@ _SUBMIT_LABEL_RE = re.compile(r"\b(submit|apply)\b", re.IGNORECASE)
 
 
 def _safe_https_host(url: str) -> str | None:
-    if not url or "\\" in url:
+    import ipaddress
+
+    if not url or any(ch in url for ch in ("\\", "\t", "\r", "\n")):
         return None
     parts = urlsplit(url)
-    if parts.scheme.lower() != "https" or parts.username or parts.password:
+    if (
+        parts.scheme.lower() != "https"
+        or "@" in parts.netloc
+        or parts.username is not None
+        or parts.password is not None
+    ):
         return None
-    host = (parts.hostname or "").lower()
-    return host or None
+    try:
+        if parts.port not in (None, 443):
+            return None
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".local"):
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+    return host
 
 
 def is_local_residential_runtime(env: Mapping[str, str] | None = None) -> bool:
@@ -96,9 +115,14 @@ def is_local_residential_runtime(env: Mapping[str, str] | None = None) -> bool:
     return not any(str(source.get(flag) or "").strip() for flag in _CLOUD_ENV_FLAGS)
 
 
-def build_allowed_domains(apply_url: str, ats_platform: str) -> set[str]:
+def build_allowed_domains(
+    apply_url: str, ats_platform: str, *, allow_custom_host: bool = False
+) -> set[str]:
     host = _safe_https_host(apply_url)
-    domains = set(_ATS_EXTRA_HOSTS.get(ats_platform.lower(), set()))
+    canonical = set(_ATS_EXTRA_HOSTS.get(ats_platform.lower(), set()))
+    if canonical and not allow_custom_host:
+        return canonical
+    domains = set(canonical)
     if host:
         domains.add(host)
     return domains
@@ -109,7 +133,7 @@ def _has_final_submit_control(page_html: str) -> bool:
     for btn in soup.find_all("button"):
         btype = str(btn.get("type") or "").lower()
         label = btn.get_text(" ", strip=True)
-        if btype == "submit" and _SUBMIT_LABEL_RE.search(label):
+        if btype in ("", "submit") and _SUBMIT_LABEL_RE.search(label):
             return True
     for inp in soup.find_all("input"):
         if str(inp.get("type") or "").lower() == "submit":
