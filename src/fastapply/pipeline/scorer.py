@@ -50,8 +50,35 @@ def _keyword_present(text: str, kw: str, *, raw_text: str | None = None) -> bool
 
 
 def _is_negated(text: str, kw: str) -> bool:
+    """Return True only when every occurrence of kw is immediately negated in its own clause."""
     escaped = re.escape(kw.lower().strip())
-    return bool(re.search(rf"\b(?:not|no|non)\s+{escaped}\b", text))
+    matches = list(re.finditer(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", text))
+    if not matches:
+        return False
+    for m in matches:
+        clause_start = max(
+            text.rfind(".", 0, m.start()),
+            text.rfind(";", 0, m.start()),
+            text.rfind("\n", 0, m.start()),
+        ) + 1
+        prefix = text[clause_start:m.start()]
+        if not re.search(r"\b(?:not|no|non)[\s-]+$", prefix):
+            return False
+    return True
+
+
+def _extract_comp_max(summary: str | None) -> float | None:
+    if not summary:
+        return None
+    nums: list[float] = []
+    for raw, mult in re.findall(r"(\d+(?:,\d+)*(?:\.\d+)?)\s*([kKmM])?", summary):
+        val = float(raw.replace(",", ""))
+        if mult.lower() == "k":
+            val *= 1_000.0
+        elif mult.lower() == "m":
+            val *= 1_000_000.0
+        nums.append(val)
+    return max(nums) if nums else None
 
 
 def score_opportunity(
@@ -153,6 +180,18 @@ def score_opportunity(
         comp_remote = 8.0
     else:
         comp_remote = 3.0
+
+    max_comp = _extract_comp_max(opp.comp_summary)
+    floor = cfg.targeting.comp_currency_floor
+    curr = (opp.comp_currency or "").strip().upper()
+    if max_comp is not None:
+        if curr == "USD" and floor.global_usd_min is not None and max_comp < floor.global_usd_min:
+            flags.append("below_comp_floor")
+        elif curr == "INR" and floor.india_lpa_min is not None:
+            summary_l = (opp.comp_summary or "").lower()
+            comp_lpa = max_comp if ("lpa" in summary_l or "lakh" in summary_l or max_comp < 500.0) else (max_comp / 100_000.0)
+            if comp_lpa < floor.india_lpa_min:
+                flags.append("below_comp_floor")
 
     breakdown = {
         "skills_fit": skills_fit,
