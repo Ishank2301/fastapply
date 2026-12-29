@@ -965,6 +965,65 @@ class Database:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def mark_notification_flushed(self, event_id: str, flushed_at_utc: str) -> bool:
+        cur = self.conn.execute(
+            "UPDATE pending_notifications SET flushed_at = ? WHERE event_id = ? AND flushed_at IS NULL",
+            (flushed_at_utc, event_id),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def release_notification_flush(self, event_id: str) -> None:
+        self.conn.execute(
+            "UPDATE pending_notifications SET flushed_at = NULL WHERE event_id = ?",
+            (event_id,),
+        )
+        self.conn.commit()
+
+    def analytics_rows(self, since_utc: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT a.id AS application_id,
+                   a.state,
+                   a.timing_strategy,
+                   a.submitted_at,
+                   a.updated_at,
+                   o.ats_platform,
+                   o.channel_tier,
+                   o.company_domain,
+                   o.fit_score,
+                   EXISTS(
+                     SELECT 1 FROM outreach_events oe
+                      WHERE oe.application_id = a.id
+                        AND oe.status IN ('sent', 'bounced')
+                   ) AS has_referral_outreach,
+                   EXISTS(
+                     SELECT 1 FROM activity_events ae
+                      WHERE ae.application_id = a.id
+                        AND ae.category IN (
+                          'REFERRAL_GRANTED', 'RECRUITER_SCREEN', 'OA_ASSESSMENT',
+                          'INTERVIEW_INVITE', 'OFFER', 'REJECTION'
+                        )
+                   ) AS has_reply,
+                   EXISTS(
+                     SELECT 1 FROM activity_events ae
+                      WHERE ae.application_id = a.id
+                        AND ae.category = 'INTERVIEW_INVITE'
+                   ) AS has_interview_event,
+                   EXISTS(
+                     SELECT 1 FROM activity_events ae
+                      WHERE ae.application_id = a.id
+                        AND ae.category = 'OFFER'
+                   ) AS has_offer_event
+              FROM applications a
+              JOIN opportunities o ON o.id = a.opportunity_id
+             WHERE COALESCE(a.submitted_at, a.updated_at) >= ?
+             ORDER BY COALESCE(a.submitted_at, a.updated_at) DESC
+            """,
+            (since_utc,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def pipeline_stats(self) -> dict[str, int]:
         stats: dict[str, int] = {
             "opportunities_total": int(
