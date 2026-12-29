@@ -42,7 +42,8 @@ def evaluate_health(
     if not oauth_ok:
         alerts.append("OAuth token invalid or expired (401/invalid_grant) — check outside Gmail immediately.")
     if watch_expiry_utc is not None:
-        ttl_hours = (watch_expiry_utc - now_utc).total_seconds() / 3600.0
+        exp_dt = watch_expiry_utc.replace(tzinfo=timezone.utc) if watch_expiry_utc.tzinfo is None else watch_expiry_utc
+        ttl_hours = (exp_dt - now_utc).total_seconds() / 3600.0
         if ttl_hours < 24.0:
             alerts.append(f"Gmail watch TTL below 24h ({ttl_hours:.1f}h remaining).")
     last_sync_raw = db.get_bot_state("last_inbox_sync_utc")
@@ -137,17 +138,18 @@ def flush_deferred_notifications(
 
     flushed_ids: list[str] = []
     dry_ids: list[str] = []
+    claim_ts = now_utc.isoformat()
     for row in pending:
         eid = str(row["event_id"])
-        if not db.mark_notification_flushed(eid, now_utc.isoformat()):
+        if not db.mark_notification_flushed(eid, claim_ts):
             continue
         try:
             res = tg.send_message(str(row["message_text"]))
         except Exception:
-            db.release_notification_flush(eid)
+            db.release_notification_flush(eid, claim_ts)
             raise
         if isinstance(res, dict) and res.get("dry_run"):
-            db.release_notification_flush(eid)
+            db.release_notification_flush(eid, claim_ts)
             dry_ids.append(eid)
             continue
         flushed_ids.append(eid)
