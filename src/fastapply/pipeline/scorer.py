@@ -49,19 +49,25 @@ def _keyword_present(text: str, kw: str, *, raw_text: str | None = None) -> bool
     return bool(re.search(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", text))
 
 
-def _is_negated(text: str, kw: str) -> bool:
+def _is_negated(text: str, kw: str, *, raw_text: str | None = None) -> bool:
     """Return True only when every occurrence of kw is immediately negated in its own clause."""
-    escaped = re.escape(kw.lower().strip())
-    matches = list(re.finditer(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", text))
+    k = kw.strip()
+    if k in _CASE_SENSITIVE_KWS and raw_text is not None:
+        target = raw_text
+        pat = rf"(?<![A-Za-z0-9-]){re.escape(k)}(?![A-Za-z0-9-])"
+    else:
+        target = text
+        pat = rf"(?<![a-z0-9]){re.escape(k.lower())}(?![a-z0-9])"
+    matches = list(re.finditer(pat, target))
     if not matches:
         return False
     for m in matches:
         clause_start = max(
-            text.rfind(".", 0, m.start()),
-            text.rfind(";", 0, m.start()),
-            text.rfind("\n", 0, m.start()),
+            target.rfind(".", 0, m.start()),
+            target.rfind(";", 0, m.start()),
+            target.rfind("\n", 0, m.start()),
         ) + 1
-        prefix = text[clause_start:m.start()]
+        prefix = target[clause_start:m.start()].lower()
         if not re.search(r"\b(?:not|no|non)[\s-]+$", prefix):
             return False
     return True
@@ -71,12 +77,24 @@ def _extract_comp_max(summary: str | None) -> float | None:
     if not summary:
         return None
     nums: list[float] = []
-    for raw, mult in re.findall(r"(\d+(?:,\d+)*(?:\.\d+)?)\s*([kKmM])?", summary):
+    # Match optional trailing unit word boundaries so "minimum"/"monthly" never trigger "m".
+    for raw, mult in re.findall(
+        r"(\d+(?:,\d+)*(?:\.\d+)?)\s*(k|m|cr|crore)?(?![A-Za-z])",
+        summary,
+        flags=re.IGNORECASE,
+    ):
         val = float(raw.replace(",", ""))
-        if mult.lower() == "k":
+        unit = (mult or "").lower()
+        if unit == "k":
             val *= 1_000.0
-        elif mult.lower() == "m":
+        elif unit == "m":
             val *= 1_000_000.0
+        elif unit in ("cr", "crore"):
+            # Normalize Crore to LPA units (1 Cr = 100 LPA).
+            val *= 100.0
+        elif val in range(1990, 2101) and "," not in raw:
+            # Skip standalone 4-digit calendar years (e.g., "(2026)").
+            continue
         nums.append(val)
     return max(nums) if nums else None
 
@@ -93,8 +111,8 @@ def score_opportunity(
     haystack = raw_haystack.lower()
 
     for bad in cfg.candidate_profile.exclude_keywords:
-        if bad.strip() and _keyword_present(haystack, bad):
-            if not _is_negated(haystack, bad):
+        if bad.strip() and _keyword_present(haystack, bad, raw_text=raw_haystack):
+            if not _is_negated(haystack, bad, raw_text=raw_haystack):
                 return ScoreResult(
                     total=0.0,
                     band="SKIP",
