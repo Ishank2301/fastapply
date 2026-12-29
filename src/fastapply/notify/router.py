@@ -35,6 +35,8 @@ def evaluate_health(
     oauth_ok: bool,
     watch_expiry_utc: datetime | None = None,
     bounce_threshold_pct: float = 3.0,
+    dmarc_fail_rate_pct: float | None = None,
+    dmarc_threshold_pct: float = 5.0,
 ) -> HealthStatus:
     alerts: list[str] = []
     if not oauth_ok:
@@ -60,6 +62,9 @@ def evaluate_health(
         alerts.append(f"7-day hard bounce rate {bounce_rate:.1f}% > {bounce_threshold_pct:.1f}% (n={sample}).")
     elif paused:
         alerts.append(f"Outbound paused: {db.get_bot_state('outbound_paused_reason') or 'manual'}")
+
+    if dmarc_fail_rate_pct is not None and dmarc_fail_rate_pct > dmarc_threshold_pct:
+        alerts.append(f"DMARC alignment failure rate {dmarc_fail_rate_pct:.1f}% > {dmarc_threshold_pct:.1f}%.")
 
     healthy = not alerts
     return HealthStatus(
