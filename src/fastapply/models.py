@@ -170,7 +170,7 @@ class CompanySlug(BaseModel):
     @field_validator("token")
     @classmethod
     def _validate_token(cls, value: str) -> str:
-        if not value or ".." in value or not _SAFE_TOKEN_RE.match(value):
+        if not value or ".." in value or not _SAFE_TOKEN_RE.fullmatch(value):
             raise ValueError(f"Unsafe ATS slug token: {value!r}")
         return value
 
