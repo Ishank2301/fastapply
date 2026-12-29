@@ -26,6 +26,10 @@ def test_sanitizer_strips_hidden_css_comments_and_escapes_delimiter():
     # Exactly one closing delimiter (the outer one)
     assert wrapped.count("</untrusted_jd>") == 1
 
+    # Nested child tags inside a hidden parent must not raise AttributeError after parent.decompose().
+    nested = '<div style="display:none"><p style="color:red"><span>secret</span></p></div><p>Visible role</p>'
+    assert sanitize_jd_html(nested) == "Visible role"
+
 
 def test_fact_linter_accepts_verified_ledger_claims_and_normalizes_80k():
     ledger = load_ledger(Path("data/career_ledger.example.yaml"))
