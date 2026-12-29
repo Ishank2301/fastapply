@@ -101,7 +101,6 @@ def compile_resume_pdf(
                     "--dont-generate-html",
                     "--dont-generate-png",
                     "--dont-generate-markdown",
-                    "--dont-generate-typst",
                 ],
                 capture_output=True,
                 text=True,
